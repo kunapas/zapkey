@@ -1,0 +1,419 @@
+// main.swift — ZapKey menu-bar app: owns the server, the menu, and the setup windows.
+
+import Cocoa
+import ServiceManagement
+
+final class PairingWindow: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private var expiry: Timer?
+    var onClose: (() -> Void)?
+
+    init(code: String, addresses: [String], port: UInt16, lifetime: TimeInterval) {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 290),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        super.init()
+        window.title = "Pair a Phone"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+
+        let intro = NSTextField(wrappingLabelWithString:
+            "Open ZapKey on your Android phone, choose this Mac, and enter this code:")
+        intro.alignment = .center
+
+        let spaced = code.prefix(3) + " " + code.suffix(3)
+        let codeLabel = NSTextField(labelWithString: String(spaced))
+        codeLabel.font = .monospacedDigitSystemFont(ofSize: 52, weight: .semibold)
+        codeLabel.alignment = .center
+
+        let where_ = addresses.isEmpty ? "No network connection found." :
+            "If the Mac isn't listed on the phone, enter its address manually:\n" +
+            addresses.map { "\($0)  (port \(port))" }.joined(separator: "\n")
+        let addressLabel = NSTextField(wrappingLabelWithString: where_)
+        addressLabel.alignment = .center
+        addressLabel.textColor = .secondaryLabelColor
+        addressLabel.font = .systemFont(ofSize: 11)
+
+        statusLabel.stringValue = "Waiting for your phone…  (code valid for \(Int(lifetime / 60)) minutes)"
+        statusLabel.alignment = .center
+        statusLabel.textColor = .secondaryLabelColor
+
+        let stack = NSStackView(views: [intro, codeLabel, statusLabel, addressLabel])
+        stack.orientation = .vertical
+        stack.spacing = 14
+        stack.edgeInsets = NSEdgeInsets(top: 24, left: 28, bottom: 24, right: 28)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        window.contentView = NSView()
+        window.contentView?.addSubview(stack)
+        if let content = window.contentView {
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                stack.topAnchor.constraint(equalTo: content.topAnchor),
+                stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            ])
+        }
+
+        expiry = Timer.scheduledTimer(withTimeInterval: lifetime, repeats: false) { [weak self] _ in
+            self?.finish(message: "The code expired. Start pairing again.", closeAfter: 4)
+        }
+        window.center()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func finish(message: String, closeAfter seconds: TimeInterval) {
+        expiry?.invalidate()
+        statusLabel.stringValue = message
+        statusLabel.textColor = .labelColor
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.window.close() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        expiry?.invalidate()
+        let callback = onClose
+        onClose = nil
+        callback?()
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, EngineHost {
+    private var statusItem: NSStatusItem!
+    private var store: ConfigStore!
+    private var engine: Engine!
+    private var server: Server?
+    private var serverNote = "Starting…"
+    private var cachedPassword: String?
+    private var pairingWindow: PairingWindow?
+    private let macName = Host.current().localizedName ?? "Mac"
+    private lazy var profileCache = ProfileCache(macName: macName)
+    private let awakeKeeper = AwakeKeeper()
+    /// Set between macOS announcing sleep and announcing a full wake.
+    private var sleeping = false
+    /// On unless switched off: a sleeping Mac can't hear the phone.
+    private var stayAwake: Bool {
+        get { UserDefaults.standard.object(forKey: "stayAwakeOnPower") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "stayAwakeOnPower") }
+    }
+    private let logURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/ZapKey.log")
+
+    // MARK: Launch
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let directory: URL
+        // ZAPKEY_CONFIG_DIR is for tests: a separate config, and the Keychain is left alone.
+        let testDirectory = ProcessInfo.processInfo.environment["ZAPKEY_CONFIG_DIR"]
+        if let override = testDirectory {
+            directory = URL(fileURLWithPath: override, isDirectory: true)
+        } else {
+            directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("ZapKey", isDirectory: true)
+        }
+        store = ConfigStore(directory: directory)
+        engine = Engine(store: store, macName: macName, host: self)
+        // Read once at launch: the Keychain can't show a permission prompt behind the lock screen.
+        cachedPassword = testDirectory == nil ? Keychain.password() : nil
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let image = NSImage(systemSymbolName: "key.fill", accessibilityDescription: "ZapKey") {
+            image.isTemplate = true
+            statusItem.button?.image = image
+        } else {
+            statusItem.button?.title = "🔑"
+        }
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+
+        profileCache.refreshIfNeeded()
+        startServer(port: store.config.port)
+        log("ZapKey started")
+        updateAwakeKeeper()
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sleeping = true
+            self?.log("Mac going to sleep")
+        }
+        workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sleeping = false
+            self?.log("Mac woke")
+        }
+
+        if store.config.devices.isEmpty && cachedPassword == nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.runSetup() }
+        }
+    }
+
+    /// Hold the Mac awake only when asked to and there is a phone that could need it.
+    private func updateAwakeKeeper() {
+        let wanted = stayAwake && !store.config.devices.isEmpty
+        if wanted != awakeKeeper.wanted {
+            awakeKeeper.wanted = wanted
+            log(wanted ? "Stay awake on power: on" : "Stay awake on power: off")
+        }
+    }
+
+    private func startServer(port: UInt16) {
+        do {
+            let server = try Server(port: port, serviceName: macName) { [weak self] request, peer, reply in
+                guard let self else { reply(["ok": false, "error": "unavailable"]); return }
+                self.engine.handle(request, from: peer, reply: reply)
+            }
+            self.server = server
+            server.start(onReady: { [weak self] in
+                guard let self else { return }
+                self.serverNote = "Listening on port \(server.port)"
+                self.log(self.serverNote)
+            }, onFailure: { [weak self] message in
+                guard let self else { return }
+                server.stop()
+                self.server = nil
+                if port != 0 {
+                    self.log("Port \(port) unavailable (\(message)); picking another")
+                    self.startServer(port: 0)
+                } else {
+                    self.serverNote = "Not listening: \(message)"
+                    self.log(self.serverNote)
+                }
+            })
+        } catch {
+            serverNote = "Not listening: \(error.localizedDescription)"
+            log(serverNote)
+        }
+    }
+
+    // MARK: Menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func info(_ title: String) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        func action(_ title: String, _ selector: Selector, state: NSControl.StateValue = .off) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+            item.target = self
+            item.state = state
+            menu.addItem(item)
+            return item
+        }
+
+        info("ZapKey — \(serverNote)")
+        info(cachedPassword == nil ? "⚠︎ Mac password not saved" : "✓ Mac password saved")
+        info(LockControl.accessibilityGranted ? "✓ Accessibility access granted" : "⚠︎ Accessibility access needed")
+        menu.addItem(.separator())
+
+        _ = action(cachedPassword == nil ? "Save Mac Password…" : "Change Saved Mac Password…", #selector(setPassword))
+        if !LockControl.accessibilityGranted {
+            _ = action("Grant Accessibility Access…", #selector(grantAccessibility))
+        }
+        _ = action("Pair a Phone…", #selector(startPairing))
+
+        let devices = store.config.devices
+        if !devices.isEmpty {
+            let parent = NSMenuItem(title: "Paired Phones", action: nil, keyEquivalent: "")
+            let submenu = NSMenu()
+            let formatter = RelativeDateTimeFormatter()
+            for device in devices {
+                let seen = engine.lastSeen[device.id].map {
+                    Date().timeIntervalSince($0) < 15 ? "in contact now" : "last seen \(formatter.localizedString(for: $0, relativeTo: Date()))"
+                } ?? "not seen since ZapKey started"
+                let line = NSMenuItem(title: "\(device.name) — \(seen)", action: nil, keyEquivalent: "")
+                line.isEnabled = false
+                submenu.addItem(line)
+                let item = NSMenuItem(title: "Remove \(device.name)  (\(Crypto.fingerprint(device.id)))",
+                                      action: #selector(removeDevice(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = device.id
+                submenu.addItem(item)
+            }
+            parent.submenu = submenu
+            menu.addItem(parent)
+        }
+
+        menu.addItem(.separator())
+        _ = action("Lock Mac Now", #selector(lockNow))
+        _ = action("Open at Login", #selector(toggleLoginItem),
+                   state: SMAppService.mainApp.status == .enabled ? .on : .off)
+        _ = action("Stay Awake on Power (so your phone can reach this Mac)", #selector(toggleStayAwake),
+                   state: stayAwake ? .on : .off)
+        menu.addItem(.separator())
+        _ = action("Quit ZapKey", #selector(quit))
+    }
+
+    // MARK: Actions
+
+    private func runSetup() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Set up ZapKey"
+        alert.informativeText = """
+            ZapKey unlocks this Mac when your Android phone confirms your fingerprint.
+
+            Three steps:
+            1. Save your Mac login password (kept in your Keychain; it is typed at the lock screen for you).
+            2. Allow ZapKey under Accessibility, so it can type at the lock screen.
+            3. Pair your phone.
+            """
+        alert.addButton(withTitle: "Set Up Now")
+        alert.addButton(withTitle: "Later")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        setPassword()
+        guard cachedPassword != nil else { return }
+        if !LockControl.accessibilityGranted { grantAccessibility() }
+        startPairing()
+    }
+
+    @objc private func setPassword() {
+        NSApp.activate(ignoringOtherApps: true)
+        var note = "Enter the password you use to log in to this Mac."
+        while true {
+            let alert = NSAlert()
+            alert.messageText = "Mac Login Password"
+            alert.informativeText = note + "\n\nIt is stored in your login Keychain and typed at the lock screen only after your phone verifies your fingerprint."
+            let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            alert.window.initialFirstResponder = field
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let password = field.stringValue
+            if password.isEmpty { continue }
+            guard Account.verify(password: password) else {
+                note = "That password didn't match your account. Try again."
+                continue
+            }
+            if Keychain.setPassword(password) {
+                cachedPassword = password
+                log("Mac password saved to Keychain")
+            } else {
+                notify("Couldn't save to the Keychain", "The password was not stored. Try again.")
+            }
+            return
+        }
+    }
+
+    @objc private func grantAccessibility() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        if !AXIsProcessTrustedWithOptions(options) {
+            notify("Allow ZapKey to control the keyboard",
+                   "In System Settings > Privacy & Security > Accessibility, switch on ZapKey. It needs this to type your password at the lock screen.")
+        }
+    }
+
+    @objc private func startPairing() {
+        if pairingWindow != nil { NSApp.activate(ignoringOtherApps: true); return }
+        guard let server else { notify("ZapKey isn't listening", serverNote); return }
+        let code = engine.beginPairing()
+        let window = PairingWindow(code: code, addresses: NetworkInfo.localIPv4Addresses(),
+                                   port: server.port, lifetime: Engine.pairingLifetime)
+        window.onClose = { [weak self] in
+            self?.engine.cancelPairing()
+            self?.pairingWindow = nil
+        }
+        pairingWindow = window
+    }
+
+    @objc private func removeDevice(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        engine.removeDevice(id: id)
+        log("Removed paired phone \(id)")
+        updateAwakeKeeper()
+    }
+
+    @objc private func toggleStayAwake() {
+        stayAwake.toggle()
+        updateAwakeKeeper()
+    }
+
+    @objc private func lockNow() { _ = LockControl.lock() }
+
+    @objc private func toggleLoginItem() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            notify("Couldn't change the login item", error.localizedDescription)
+        }
+    }
+
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    private func notify(_ title: String, _ text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
+
+    // MARK: EngineHost
+
+    var isLocked: Bool { LockControl.isLocked }
+
+    var isAsleep: Bool {
+        if LockControl.displayAsleep { return true }
+        if let awake = LockControl.fullyAwake { return !awake }
+        return sleeping
+    }
+
+    var readinessIssue: String? {
+        if cachedPassword == nil { return "no_password" }
+        if !LockControl.accessibilityGranted { return "no_accessibility" }
+        return nil
+    }
+
+    var profile: (hash: String, payload: Data)? {
+        profileCache.refreshIfNeeded()
+        return profileCache.current
+    }
+
+    func performUnlock(completion: @escaping (Bool, String) -> Void) {
+        guard let password = cachedPassword else { completion(false, "no_password"); return }
+        // Never type a password that no longer matches the account.
+        guard Account.verify(password: password) else { completion(false, "password_changed"); return }
+        LockControl.unlock(password: password, completion: completion)
+    }
+
+    func performLock() -> Bool { LockControl.lock() }
+
+    func performWake() { LockControl.wakeDisplay() }
+
+    func confirmPairing(name: String, fingerprint: String, completion: @escaping (Bool) -> Void) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Pair with “\(name)”?"
+        alert.informativeText = "Check that your phone shows this same fingerprint:\n\n\(fingerprint)\n\nOnly allow if it matches. This phone will then be able to unlock this Mac."
+        alert.addButton(withTitle: "Don't Allow")
+        alert.addButton(withTitle: "Allow")
+        completion(alert.runModal() == .alertSecondButtonReturn)
+    }
+
+    func pairingEnded(device: PairedDevice?, reason: String) {
+        pairingWindow?.finish(message: device == nil ? reason : "✓ \(reason)", closeAfter: device == nil ? 4 : 2)
+        updateAwakeKeeper()
+    }
+
+    func log(_ message: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        guard let data = "\(stamp)  \(message)\n".data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: logURL)
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

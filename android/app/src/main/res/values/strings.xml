@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">ZapKey</string>
+    <string name="tile_label">Unlock Mac</string>
+    <string name="unlock">Unlock with fingerprint</string>
+    <string name="lock">Lock Mac</string>
+    <string name="wake">Wake Mac</string>
+    <string name="serial_label">Serial  %1$s</string>
+    <string name="pair">Pair with your Mac</string>
+    <string name="intro">Use this phone\'s fingerprint reader to unlock your Mac.\n\nOn the Mac, open ZapKey from the menu bar and choose “Pair a Phone…”.</string>
+    <string name="menu_auto">Ask for fingerprint when opened</string>
+    <string name="menu_unpair">Unpair this Mac</string>
+    <string name="pair_title">Pair with your Mac</string>
+    <string name="pair_found">Macs found on this Wi-Fi</string>
+    <string name="pair_searching">Searching…</string>
+    <string name="pair_manual">Or enter the Mac\'s address</string>
+    <string name="pair_host_hint">IP address (e.g. 192.168.1.20)</string>
+    <string name="pair_port_hint">Port</string>
+    <string name="pair_code_hint">6-digit code shown on the Mac</string>
+    <string name="pair_button">Pair</string>
+</resources>

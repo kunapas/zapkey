@@ -1,0 +1,6 @@
+<resources>
+    <color name="icon_background">#3B5BDB</color>
+    <color name="locked">#FFB38A</color>
+    <color name="unlocked">#8CE99A</color>
+    <color name="searching">#B3FFFFFF</color>
+</resources>

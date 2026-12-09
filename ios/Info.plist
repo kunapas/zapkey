@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Needed to find the Mac over Bonjour. Everything else in the app's Info.plist is generated
+         from the build settings in the Xcode project. -->
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_zapkey._tcp</string>
+    </array>
+</dict>
+</plist>

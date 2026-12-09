@@ -1,0 +1,20 @@
+# Build output
+build/
+dist/
+.gradle/
+.kotlin/
+DerivedData/
+
+# Machine-specific settings
+local.properties
+.idea/
+*.iml
+xcuserdata/
+*.xcuserstate
+.DS_Store
+
+# Signing material never belongs in the repository
+*.jks
+*.keystore
+*.p12
+*.mobileprovision

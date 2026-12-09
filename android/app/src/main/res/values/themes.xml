@@ -1,0 +1,13 @@
+<resources>
+    <!-- Always dark: the main screen sits on the Mac's wallpaper, so text and icons are light. -->
+    <style name="Theme.ZapKey" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#9DB2FF</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">@drawable/bg_gradient</item>
+    </style>
+
+    <style name="Circle" parent="">
+        <item name="cornerSize">50%</item>
+    </style>
+</resources>
