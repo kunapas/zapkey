@@ -101,6 +101,8 @@ engine on macOS, without Xcode.
   serial number (only the last 6 characters; the rest is masked on the Mac and never sent), and
   whether the Mac is locked. It checks every few seconds; the buttons work only while the paired Mac is reachable and
   are greyed out otherwise (for example when the phone is off Wi-Fi).
+- The menu (top right) has **Buy me a coffee**, which opens the author's tip page in the
+  browser. It is voluntary and unlocks nothing in the app.
 - Or add the **Unlock Mac** tile to Quick Settings (pull down, edit tiles) for one-swipe access.
 - **Lock Mac** locks the screen immediately.
 - **Wake Mac** appears when the Mac is asleep or its screens are off (the status then reads

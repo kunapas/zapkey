@@ -8,6 +8,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +17,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.view.View
 import android.widget.ImageView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
@@ -137,6 +139,7 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 R.id.menu_unpair -> { confirmUnpair(); true }
+                R.id.menu_support -> { openSupportPage(); true }
                 else -> false
             }
         }
@@ -570,6 +573,16 @@ class MainActivity : AppCompatActivity() {
         "busy" -> "The Mac is already working on an unlock."
         "bad_request" -> "The ZapKey app on your Mac is older than this one. Update it on the Mac."
         else -> "The Mac replied: $error"
+    }
+
+    /** Opens the tip page in the phone's browser. Nothing in the app depends on it. */
+    private fun openSupportPage() {
+        val url = getString(R.string.support_url)
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            Toast.makeText(this, getString(R.string.support_no_browser, url), Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun confirmUnpair() {

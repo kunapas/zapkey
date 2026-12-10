@@ -9,6 +9,10 @@
     <string name="intro">Use this phone\'s fingerprint reader to unlock your Mac.\n\nOn the Mac, open ZapKey from the menu bar and choose “Pair a Phone…”.</string>
     <string name="menu_auto">Ask for fingerprint when opened</string>
     <string name="menu_unpair">Unpair this Mac</string>
+    <string name="menu_support">Buy me a coffee</string>
+    <!-- Where "Buy me a coffee" in the menu opens. A voluntary tip: it unlocks nothing in the app. -->
+    <string name="support_url" translatable="false">https://buymeacoffee.com/sr48</string>
+    <string name="support_no_browser">No browser to open the page: %1$s</string>
     <string name="pair_title">Pair with your Mac</string>
     <string name="pair_found">Macs found on this Wi-Fi</string>
     <string name="pair_searching">Searching…</string>
