@@ -31,6 +31,13 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- Handles its own rotation so a password being typed or a backup being written isn't lost. -->
+        <activity
+            android:name=".BackupActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".UnlockTileService"
             android:exported="true"

@@ -36,10 +36,11 @@ final class MockMac: EngineHost {
         unlocks += 1; isLocked = false; completion(true, "unlocked")
     }
     func performLock(completion: @escaping (Bool) -> Void) { locks += 1; isLocked = true; completion(true) }
-    func confirmPairing(name: String, fingerprint: String, completion: @escaping (Bool) -> Void) {
+    func confirmPairing(name: String, fingerprint: String, offersRestore: Bool, replacing: [String], completion: @escaping (Bool, Bool) -> Void) {
         shownFingerprint = fingerprint
-        completion(allowPairing)
+        completion(allowPairing, false)
     }
+    func phoneRestored(name: String, fingerprint: String) {}
     func pairingEnded(device: PairedDevice?, reason: String) {}
     func log(_ message: String) {}
 }

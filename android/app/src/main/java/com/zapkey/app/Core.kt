@@ -81,6 +81,14 @@ object Proto {
     fun pairProof(code: String, authKeyB64: String, deviceKeyB64: String): String =
         b64(hmac(code, "zapkey-pair-v1|$authKeyB64|$deviceKeyB64"))
 
+    /** Proof of the pairing code that also covers the recovery key, so it can't be swapped on the way. */
+    fun pairRecoveryProof(code: String, authKeyB64: String, deviceKeyB64: String, recoveryKeyB64: String): String =
+        b64(hmac(code, "zapkey-pair-v2|$authKeyB64|$deviceKeyB64|$recoveryKeyB64"))
+
+    /** What a backup's recovery key signs to hand a Mac's pairing over to keys made on this phone. */
+    fun restoreMessage(macId: String, oldKeyId: String, authKeyB64: String, deviceKeyB64: String, recoveryKeyB64: String) =
+        "zapkey-restore-v1|$macId|$oldKeyId|$authKeyB64|$deviceKeyB64|$recoveryKeyB64"
+
     fun pairOkProofValid(code: String, macId: String, keyId: String, proofB64: String): Boolean {
         val expected = hmac(code, "zapkey-pair-ok-v1|$macId|$keyId")
         val actual = try { Base64.getDecoder().decode(proofB64) } catch (e: IllegalArgumentException) { return false }
@@ -95,19 +103,22 @@ object Proto {
 }
 
 /**
- * Two P-256 keys that never leave the phone's secure hardware:
- *  - AUTH   can sign only right after a fingerprint match (one signature per match). Used to unlock.
- *  - DEVICE signs without a prompt. Used to lock.
+ * Two P-256 keys for each paired Mac, made inside the Android Keystore and impossible to copy out:
+ *  - auth   can sign only right after a biometric match (one signature per match). Used to unlock.
+ *  - device signs without a prompt. Used to lock and wake.
+ * `slot` names the Mac they belong to (see Macs).
  */
 object Keys {
     private const val STORE = "AndroidKeyStore"
-    private const val AUTH = "zapkey_auth"
-    private const val DEVICE = "zapkey_device"
+    // The first Mac keeps the names its keys had before the app could hold several Macs.
+    private fun auth(slot: String) = if (slot == Macs.ORIGINAL) "zapkey_auth" else "zapkey_auth_$slot"
+    private fun device(slot: String) = if (slot == Macs.ORIGINAL) "zapkey_device" else "zapkey_device_$slot"
+    private fun store() = KeyStore.getInstance(STORE).apply { load(null) }
 
     /** Creates fresh keys and returns their public halves (X.509 DER) as auth to device. */
-    fun generate(): Pair<ByteArray, ByteArray> {
-        delete()
-        return create(AUTH, biometric = true).encoded to create(DEVICE, biometric = false).encoded
+    fun generate(slot: String): Pair<ByteArray, ByteArray> {
+        delete(slot)
+        return create(auth(slot), biometric = true).encoded to create(device(slot), biometric = false).encoded
     }
 
     private fun create(alias: String, biometric: Boolean): PublicKey {
@@ -131,36 +142,27 @@ object Keys {
     }
 
     /** True while either key is still on the phone. */
-    fun exist(): Boolean {
-        val store = KeyStore.getInstance(STORE).apply { load(null) }
-        return store.containsAlias(AUTH) || store.containsAlias(DEVICE)
-    }
+    fun exist(slot: String): Boolean = store().let { it.containsAlias(auth(slot)) || it.containsAlias(device(slot)) }
 
     /** True only when both keys are on the phone: what a working pairing needs. */
-    fun complete(): Boolean {
-        val store = KeyStore.getInstance(STORE).apply { load(null) }
-        return store.containsAlias(AUTH) && store.containsAlias(DEVICE)
+    fun complete(slot: String): Boolean = store().let { it.containsAlias(auth(slot)) && it.containsAlias(device(slot)) }
+
+    fun delete(slot: String) {
+        val store = store()
+        for (alias in listOf(auth(slot), device(slot))) if (store.containsAlias(alias)) store.deleteEntry(alias)
     }
 
-    fun delete() {
-        val store = KeyStore.getInstance(STORE).apply { load(null) }
-        for (alias in listOf(AUTH, DEVICE)) if (store.containsAlias(alias)) store.deleteEntry(alias)
-    }
-
-    private fun privateKey(alias: String): PrivateKey {
-        val store = KeyStore.getInstance(STORE).apply { load(null) }
-        return store.getKey(alias, null) as? PrivateKey
-            ?: throw KeyPermanentlyInvalidatedException("Key $alias is missing")
-    }
+    private fun privateKey(alias: String): PrivateKey =
+        store().getKey(alias, null) as? PrivateKey ?: throw KeyPermanentlyInvalidatedException("Key $alias is missing")
 
     /** A signature object that only works after BiometricPrompt approves it. */
     @Throws(KeyPermanentlyInvalidatedException::class)
-    fun authSignature(): Signature =
-        Signature.getInstance("SHA256withECDSA").apply { initSign(privateKey(AUTH)) }
+    fun authSignature(slot: String): Signature =
+        Signature.getInstance("SHA256withECDSA").apply { initSign(privateKey(auth(slot))) }
 
-    fun deviceSign(message: String): ByteArray =
+    fun deviceSign(slot: String, message: String): ByteArray =
         Signature.getInstance("SHA256withECDSA").run {
-            initSign(privateKey(DEVICE))
+            initSign(privateKey(device(slot)))
             update(message.toByteArray(Charsets.UTF_8))
             sign()
         }
@@ -209,8 +211,139 @@ object TipReminder {
     }
 }
 
-class Prefs(context: Context) {
-    private val sp = context.getSharedPreferences("zapkey", Context.MODE_PRIVATE)
+/** Settings that belong to the app and the person, not to any one Mac. */
+class AppSettings(context: Context) {
+    private val sp = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+
+    var autoPrompt: Boolean
+        get() = sp.getBoolean("autoPrompt", true)
+        set(value) = sp.edit().putBoolean("autoPrompt", value).apply()
+
+    /** The paired Macs, in the order they were added. Each name is a "slot" (see Macs). */
+    var slots: List<String>
+        get() = (sp.getString("slots", "") ?: "").split(",").filter { it.isNotEmpty() }
+        set(value) { sp.edit().putString("slots", value.joinToString(",")).commit() }
+
+    /**
+     * The Mac the app opens on, and the one the Quick Settings tile unlocks: the Mac unlocked most
+     * recently, or one that has just been paired or restored. Looking at another Mac doesn't change it.
+     */
+    var current: String
+        get() = sp.getString("current", "") ?: ""
+        set(value) { if (value != current) sp.edit().putString("current", value).commit() }
+
+    /** Public half of this phone's recovery key (see Recovery); empty until first needed. */
+    val recoveryPublic: String get() = sp.getString("recoveryPublic", "") ?: ""
+    /** The private half, readable only through a Keystore key that needs a biometric match. */
+    val recoveryWrapped: String get() = sp.getString("recoveryWrapped", "") ?: ""
+    fun saveRecovery(publicB64: String, wrappedB64: String) {
+        sp.edit().putString("recoveryPublic", publicB64).putString("recoveryWrapped", wrappedB64).commit()
+    }
+
+    // The tip reminder. These describe the person, not a pairing, so unpairing keeps them.
+
+    /** The person has said they tipped: the reminder never appears again. */
+    var tipped: Boolean
+        get() = sp.getBoolean("tipped", false)
+        set(value) = sp.edit().putBoolean("tipped", value).apply()
+
+    /** Successful unlocks so far: the reminder waits until the app has proved useful. */
+    var unlockCount: Int
+        get() = sp.getInt("unlockCount", 0)
+        set(value) = sp.edit().putInt("unlockCount", value).apply()
+
+    /** When the reminder was last shown (clock time, milliseconds); 0 if never. */
+    var tipAskedAt: Long
+        get() = sp.getLong("tipAskedAt", 0L)
+        set(value) = sp.edit().putLong("tipAskedAt", value).apply()
+
+    companion object {
+        const val FILE = "zapkey"
+    }
+}
+
+/**
+ * The paired Macs. Each has a "slot": a short name that picks out its settings file, its two keys
+ * and its cached pictures, so nothing of one Mac is ever used for another.
+ */
+object Macs {
+    /** The slot of a Mac paired before the app could hold several. Its keys and files keep their old names. */
+    const val ORIGINAL = "first"
+    /** Used for the screen shown when nothing is paired. Never holds anything. */
+    const val NONE = "none"
+    const val MAX = 12
+    private val PAIRING_FIELDS = listOf(
+        "keyId", "macId", "macName", "serviceName", "host", "port", "userName", "profileHash",
+        "serial", "chip", "memory", "wake", "goodSegment",
+    )
+
+    fun newSlot(): String = ByteArray(6).also { java.security.SecureRandom().nextBytes(it) }
+        .joinToString("") { "%02x".format(it) }
+
+    /** Moves the single pairing kept by earlier versions into a slot of its own. Safe to repeat. */
+    fun migrate(context: Context) {
+        val old = context.getSharedPreferences(AppSettings.FILE, Context.MODE_PRIVATE)
+        if (!old.contains("keyId")) return
+        val target = context.getSharedPreferences(Prefs.file(ORIGINAL), Context.MODE_PRIVATE).edit().clear()
+        for ((name, value) in old.all) {
+            if (name !in PAIRING_FIELDS) continue
+            when (value) {
+                is String -> target.putString(name, value)
+                is Int -> target.putInt(name, value)
+                is Boolean -> target.putBoolean(name, value)
+                is Long -> target.putLong(name, value)
+            }
+        }
+        if (!target.commit()) return
+        val settings = AppSettings(context)
+        settings.slots = (listOf(ORIGINAL) + settings.slots).distinct()
+        if (settings.current.isEmpty()) settings.current = ORIGINAL
+        old.edit().apply { PAIRING_FIELDS.forEach { remove(it) } }.commit()
+    }
+
+    fun all(context: Context): List<Prefs> = AppSettings(context).slots.map { Prefs(context, it) }.filter { it.paired }
+
+    /** The Mac to open on: the last one unlocked if it is still paired, else the first, else an empty placeholder. */
+    fun current(context: Context): Prefs {
+        val macs = all(context)
+        val chosen = AppSettings(context).current
+        return macs.firstOrNull { it.slot == chosen } ?: macs.firstOrNull() ?: Prefs(context, NONE)
+    }
+
+    /**
+     * Adds a Mac to the list. A Mac just paired becomes the one the app opens on, so it can be tried
+     * at once; a Mac restored from a backup doesn't displace the one unlocked last.
+     */
+    fun add(context: Context, slot: String, openOnIt: Boolean = true) {
+        val settings = AppSettings(context)
+        val hadCurrent = all(context).any { it.slot == settings.current }
+        settings.slots = (settings.slots + slot).distinct()
+        if (openOnIt || !hadCurrent) settings.current = slot
+    }
+
+    /**
+     * Erases everything this phone holds for one Mac: its keys, its pairing details and its cached
+     * pictures. False if Android didn't erase a key (the rest is still erased).
+     */
+    fun forget(context: Context, slot: String): Boolean {
+        try { Keys.delete(slot) } catch (e: Exception) { /* checked below */ }
+        val keysGone = try { !Keys.exist(slot) } catch (e: Exception) { false }
+        // The lock keeps a profile download that is still finishing from writing after this.
+        synchronized(ProfileStore.LOCK) {
+            Prefs(context, slot).clearPairing()
+            context.deleteSharedPreferences(Prefs.file(slot))
+            ProfileStore(context, slot).clear()
+        }
+        val settings = AppSettings(context)
+        settings.slots = settings.slots - slot
+        if (settings.current == slot) settings.current = settings.slots.firstOrNull() ?: ""
+        return keysGone
+    }
+}
+
+/** Everything the phone remembers about one paired Mac. */
+class Prefs(context: Context, val slot: String) {
+    private val sp = context.getSharedPreferences(file(slot), Context.MODE_PRIVATE)
 
     val paired: Boolean get() = sp.contains("keyId")
     val keyId: String get() = sp.getString("keyId", "") ?: ""
@@ -231,6 +364,19 @@ class Prefs(context: Context) {
     val wakeAddresses: List<String>
         get() = (sp.getString("wake", "") ?: "").split(",").filter { it.isNotEmpty() }
 
+    /**
+     * The recovery key (public half) this Mac holds for this phone; empty if the Mac holds none.
+     * The Mac can go into a backup only while this is still the phone's current recovery key.
+     */
+    val recoveryKey: String get() = sp.getString("recoveryKey", "") ?: ""
+
+    /**
+     * Signed hand-over statements this Mac may not have seen yet, oldest first (a JSON array).
+     * They come from restoring a backup: each tells the Mac to replace the keys it knows with the
+     * next ones. They hold no secret, and a Mac ignores one it has already applied.
+     */
+    val chain: String get() = sp.getString("chain", "[]") ?: "[]"
+
     fun saveProfile(profile: JSONObject) {
         val edit = sp.edit()
             .putString("profileHash", Replies.text(profile, "hash", 64))
@@ -244,14 +390,14 @@ class Prefs(context: Context) {
         edit.apply()
     }
 
-    var autoPrompt: Boolean
-        get() = sp.getBoolean("autoPrompt", true)
-        set(value) = sp.edit().putBoolean("autoPrompt", value).apply()
-
-    fun savePairing(keyId: String, macId: String, macName: String, serviceName: String, host: String, port: Int) {
-        sp.edit().putString("keyId", keyId).putString("macId", macId).putString("macName", macName)
-            .putString("serviceName", serviceName).putString("host", host).putInt("port", port).apply()
-    }
+    fun savePairing(
+        keyId: String, macId: String, macName: String, serviceName: String, host: String, port: Int,
+        recoveryKey: String = "", chain: String = "[]", wake: String = "", goodSegment: String = "",
+    ): Boolean = sp.edit().clear()
+        .putString("keyId", keyId).putString("macId", macId).putString("macName", macName)
+        .putString("serviceName", serviceName).putString("host", host).putInt("port", port)
+        .putString("recoveryKey", recoveryKey).putString("chain", chain)
+        .putString("wake", wake).putString("goodSegment", goodSegment).commit()
 
     /** The phone's Wi-Fi segment the last time the Mac answered. */
     var goodSegment: String
@@ -262,35 +408,12 @@ class Prefs(context: Context) {
         sp.edit().putString("host", host).putInt("port", port).apply()
     }
 
-    // The tip reminder. These describe the person, not the pairing, so unpairing keeps them.
-
-    /** The person has said they tipped: the reminder never appears again. */
-    var tipped: Boolean
-        get() = sp.getBoolean("tipped", false)
-        set(value) = sp.edit().putBoolean("tipped", value).apply()
-
-    /** Successful unlocks so far: the reminder waits until the app has proved useful. */
-    var unlockCount: Int
-        get() = sp.getInt("unlockCount", 0)
-        set(value) = sp.edit().putInt("unlockCount", value).apply()
-
-    /** When the reminder was last shown (clock time, milliseconds); 0 if never. */
-    var tipAskedAt: Long
-        get() = sp.getLong("tipAskedAt", 0L)
-        set(value) = sp.edit().putLong("tipAskedAt", value).apply()
-
-    fun clearPairing() {
-        val auto = autoPrompt
-        val hasTipped = tipped
-        val unlocks = unlockCount
-        val asked = tipAskedAt
-        // commit(), not apply(): unpairing must be on disk before the screen says it is done.
-        sp.edit().clear().putBoolean("autoPrompt", auto).putBoolean("tipped", hasTipped)
-            .putInt("unlockCount", unlocks).putLong("tipAskedAt", asked).commit()
-    }
+    /** commit(), not apply(): unpairing must be on disk before the screen says it is done. */
+    fun clearPairing() { sp.edit().clear().commit() }
 
     companion object {
         const val DEFAULT_PORT = 47600
+        fun file(slot: String) = "zapkey_mac_$slot"
     }
 }
 
@@ -554,9 +677,11 @@ object Discovery {
 }
 
 /** The Mac's wallpaper and account picture, kept on the phone so the screen looks right instantly. */
-class ProfileStore(context: Context) {
-    private val wallpaperFile = File(context.filesDir, "wallpaper.jpg")
-    private val avatarFile = File(context.filesDir, "avatar.jpg")
+class ProfileStore(context: Context, slot: String) {
+    // The first Mac keeps the file names it had before the app could hold several Macs.
+    private val suffix = if (slot == Macs.ORIGINAL) "" else "_$slot"
+    private val wallpaperFile = File(context.filesDir, "wallpaper$suffix.jpg")
+    private val avatarFile = File(context.filesDir, "avatar$suffix.jpg")
     private val all get() = listOf(wallpaperFile, avatarFile).flatMap { listOf(it, File(it.path + ".tmp")) }
 
     fun save(profile: JSONObject) {
@@ -646,6 +771,25 @@ class MacLink(private val context: Context, private val prefs: Prefs) {
 
     fun hello(): JSONObject = request(JSONObject().put("op", "hello").put("keyId", prefs.keyId))
 
+    /** True if this Mac was restored from a backup and may not have been told yet. */
+    val hasRestoreToFinish: Boolean get() = prefs.chain.length > 2
+
+    /**
+     * Finishes a restore from backup: sends the Mac the signed hand-over statements, oldest first.
+     * A Mac answers "not paired" to one it has already applied, which is fine. True if it accepted any.
+     */
+    fun finishRestore(): Boolean {
+        val chain = try { org.json.JSONArray(prefs.chain) } catch (e: Exception) { return false }
+        var accepted = false
+        for (i in 0 until minOf(chain.length(), BackupData.MAX_CHAIN)) {
+            val statement = chain.optJSONObject(i) ?: continue
+            val request = JSONObject(statement.toString()).put("op", "restore")
+                .put("name", Build.MODEL ?: "Android phone")
+            if (request(request, readTimeoutMs = 8000, rediscover = false).optBoolean("ok")) accepted = true
+        }
+        return accepted
+    }
+
     /** Cheap "are you there, are you locked" check, used for polling. */
     fun status(rediscover: Boolean): JSONObject =
         request(JSONObject().put("op", "status").put("keyId", prefs.keyId), 4000, rediscover)
@@ -658,7 +802,7 @@ class MacLink(private val context: Context, private val prefs: Prefs) {
         val oneTime = KeyPairGenerator.getInstance("EC")
             .apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
         val oneTimeB64 = Proto.b64(oneTime.public.encoded)
-        val signature = Keys.deviceSign(Proto.profileMessage(prefs.macId, nonce, oneTimeB64))
+        val signature = Keys.deviceSign(prefs.slot, Proto.profileMessage(prefs.macId, nonce, oneTimeB64))
         val reply = request(
             JSONObject().put("op", "profile").put("keyId", prefs.keyId).put("nonce", nonce)
                 .put("ephKey", oneTimeB64).put("sig", Proto.b64(signature)),

@@ -2,7 +2,8 @@
 //
 // Wire protocol: one JSON object per line over TCP, one request -> one reply, then close.
 //
-//   pair  {op, name, authKey, deviceKey, proof}        -> {ok, macId, macName, proof}
+//   pair  {op, name, authKey, deviceKey, proof[, recoveryKey, proofR]} -> {ok, macId, macName, proof[, restore]}
+//   restore {op, keyId, name, authKey, deviceKey, recoveryKey, sig} -> {ok, keyId}
 //   hello {op, keyId}                                  -> {ok, locked, nonce, macId, macName[, issue]}
 //   act   {op, keyId, action, nonce, sig}              -> {ok, result|error, locked}
 //   status  {op, keyId}                                -> {ok, locked, profile[, issue]}   (no nonce; safe to poll)
@@ -17,6 +18,11 @@
 //   authKey   — usable only after a fingerprint match; signs "unlock"
 //   deviceKey — no fingerprint needed; signs "lock"
 // Every action signs  "zapkey-v1|<action>|<macId>|<nonce>"  with a single-use nonce from this Mac.
+//
+// A phone may also hand over a third key at pairing, the recoveryKey. Its private half is what the
+// phone's encrypted backup holds. "restore" lets whoever holds it swap the phone's entry for new
+// keys made on a replacement phone: the old phone stops working at that moment, and the recovery
+// key itself is replaced, so a backup works once. The unlock keys themselves are never backed up.
 
 import Foundation
 import CryptoKit
@@ -27,6 +33,10 @@ struct PairedDevice: Codable, Equatable {
     var authKey: String     // base64 X.509 SubjectPublicKeyInfo (DER)
     var deviceKey: String   // base64 X.509 SubjectPublicKeyInfo (DER)
     var addedAt: Date
+    /// Set only if the owner agreed, at pairing, that this phone may be moved to a new phone from
+    /// its backup. Checks the signature on a "restore" request.
+    var recoveryKey: String? = nil
+    var restoredAt: Date? = nil
 }
 
 struct Config: Codable {
@@ -197,6 +207,24 @@ enum Crypto {
         "zapkey-pair-v1|\(authKey)|\(deviceKey)"
     }
 
+    /// Covers the recovery key too, so nobody between the phone and the Mac can swap in their own.
+    static func pairRecoveryMessage(authKey: String, deviceKey: String, recoveryKey: String) -> String {
+        "zapkey-pair-v2|\(authKey)|\(deviceKey)|\(recoveryKey)"
+    }
+
+    /// What the old recovery key signs to hand a phone's place over to new keys.
+    static func restoreMessage(macId: String, oldId: String, authKey: String, deviceKey: String, recoveryKey: String) -> String {
+        "zapkey-restore-v1|\(macId)|\(oldId)|\(authKey)|\(deviceKey)|\(recoveryKey)"
+    }
+
+    /// A phone's name as it will be shown and logged: one line, no control characters, 40 at most.
+    static func cleanName(_ raw: String) -> String {
+        let unwanted = CharacterSet.controlCharacters.union(.newlines)
+        let cleaned = String(raw.unicodeScalars.filter { !unwanted.contains($0) })
+            .trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? "Android phone" : String(cleaned.prefix(40))
+    }
+
     static func pairOkMessage(macId: String, deviceId: String) -> String {
         "zapkey-pair-ok-v1|\(macId)|\(deviceId)"
     }
@@ -255,7 +283,13 @@ protocol EngineHost: AnyObject {
     func performLock(completion: @escaping (_ locked: Bool) -> Void)
     /// Brings a Mac that a network wake signal has only half-woken fully awake, displays included.
     func performWake()
-    func confirmPairing(name: String, fingerprint: String, completion: @escaping (Bool) -> Void)
+    /// `offersRestore`: the phone asks to be restorable from its backup. The answer says whether to
+    /// pair at all and, separately, whether to allow that.
+    /// `replacing` names the phone already paired, which will stop working if this one is allowed.
+    func confirmPairing(name: String, fingerprint: String, offersRestore: Bool, replacing: [String],
+                        completion: @escaping (_ allowed: Bool, _ allowRestore: Bool) -> Void)
+    /// A paired phone's place was taken over by a new phone using the old one's backup.
+    func phoneRestored(name: String, fingerprint: String)
     func pairingEnded(device: PairedDevice?, reason: String)
     func log(_ message: String)
 }
@@ -266,7 +300,8 @@ final class Engine {
     /// Long enough to touch the sensor, short enough that a held-back request soon goes stale.
     static let nonceLifetime: TimeInterval = 30
     static let pairingLifetime: TimeInterval = 180
-    static let maxDevices = 5
+    /// One Mac, one phone. Pairing another replaces it, after the owner has been told and confirmed.
+    static let maxDevices = 1
     /// One phone can't use up the whole challenge table.
     static let maxNoncesPerDevice = 8
 
@@ -345,6 +380,7 @@ final class Engine {
         case "status": status(req, reply)
         case "profile": profile(req, reply)
         case "pair": pair(req, reply)
+        case "restore": restore(req, reply)
         default: reply(fail("bad_request"))
         }
     }
@@ -487,8 +523,23 @@ final class Engine {
               let id = Crypto.deviceId(authKeyB64: authKey, deviceKeyB64: deviceKey) else {
             reply(fail("bad_request")); return
         }
+        // Optional third key for backup restore. If it is sent it must be sound and covered by its
+        // own proof; a request that gets this wrong is refused, not paired without it.
+        var recoveryKey: String?
+        if let offered = req["recoveryKey"] as? String {
+            guard Crypto.isValidPublicKey(offered), offered != authKey, offered != deviceKey,
+                  req["proofR"] is String else { reply(fail("bad_request")); return }
+            recoveryKey = offered
+        }
         let message = Crypto.pairMessage(authKey: authKey, deviceKey: deviceKey)
-        guard Crypto.hmacValid(code: session.code, message: message, macB64: proof) else {
+        var proofsValid = Crypto.hmacValid(code: session.code, message: message, macB64: proof)
+        if let recoveryKey, proofsValid {
+            proofsValid = Crypto.hmacValid(
+                code: session.code,
+                message: Crypto.pairRecoveryMessage(authKey: authKey, deviceKey: deviceKey, recoveryKey: recoveryKey),
+                macB64: req["proofR"] as? String ?? "")
+        }
+        guard proofsValid else {
             host.log("Pairing attempt with a wrong code" + (currentPeer.isEmpty ? "" : " from \(currentPeer)"))
             session.attemptsLeft -= 1
             if session.attemptsLeft <= 0 {
@@ -500,22 +551,17 @@ final class Engine {
             reply(fail("bad_code")); return
         }
 
-        // No silent replacement of an older phone: the owner removes one first.
-        guard store.config.devices.count < Engine.maxDevices else {
-            pairing = nil
-            host.pairingEnded(device: nil, reason: "\(Engine.maxDevices) phones are already paired. Remove one under Paired Phones, then pair again.")
-            reply(fail("too_many")); return
-        }
+        // Only one phone is paired at a time. A new one takes the place of the one already there, but
+        // never silently: the owner is shown which phone will stop working before allowing it.
+        let replaced = store.config.devices.filter { $0.id != id }
 
-        let unwanted = CharacterSet.controlCharacters.union(.newlines)
-        let cleaned = String(rawName.unicodeScalars.filter { !unwanted.contains($0) })
-            .trimmingCharacters(in: .whitespaces)
-        let name = cleaned.isEmpty ? "Android phone" : String(cleaned.prefix(40))
+        let name = Crypto.cleanName(rawName)
         let code = session.code
         session.confirming = true
         pairing = session
 
-        host.confirmPairing(name: name, fingerprint: Crypto.fingerprint(id)) { [weak self] allowed in
+        host.confirmPairing(name: name, fingerprint: Crypto.fingerprint(id), offersRestore: recoveryKey != nil,
+                            replacing: replaced.map(\.name)) { [weak self] allowed, allowRestore in
             // Still the same pairing attempt, and still inside its time limit when the answer came.
             guard let self, let current = self.pairing, current.code == code else {
                 reply(["ok": false, "error": "not_pairing"]); return
@@ -531,11 +577,11 @@ final class Engine {
                 host.pairingEnded(device: nil, reason: "Pairing was declined.")
                 return
             }
-            let device = PairedDevice(id: id, name: name, authKey: authKey, deviceKey: deviceKey, addedAt: Date())
-            let saved = self.store.commit { cfg in
-                cfg.devices.removeAll { $0.id == id }
-                cfg.devices.append(device)
-            }
+            let restorable = allowRestore && recoveryKey != nil
+            let device = PairedDevice(id: id, name: name, authKey: authKey, deviceKey: deviceKey, addedAt: Date(),
+                                      recoveryKey: restorable ? recoveryKey : nil)
+            let before = self.store.config.devices.filter { $0.id != id }
+            let saved = self.store.commit { cfg in cfg.devices = [device] }
             guard saved else {
                 host.log("Pairing with \(name) could not be saved")
                 reply(self.fail("unavailable"))
@@ -543,12 +589,63 @@ final class Engine {
                 return
             }
             let macId = self.store.config.macId
-            host.log("Paired with \(name) (\(Crypto.fingerprint(id)))")
+            // The phone that was paired until now is out: its challenges go, and an unlock it had
+            // waiting to type notices by itself that its phone is no longer in the list.
+            for old in before {
+                self.nonces = self.nonces.filter { $0.value.device != old.id }
+                self.lastSeen[old.id] = nil
+                host.log("\(old.name) (\(Crypto.fingerprint(old.id))) is no longer paired: replaced by \(name)")
+            }
+            host.log("Paired with \(name) (\(Crypto.fingerprint(id)))" + (restorable ? ", restorable from its backup" : ""))
             reply([
-                "ok": true, "macId": macId, "macName": self.macName,
+                "ok": true, "macId": macId, "macName": self.macName, "restore": restorable,
                 "proof": Crypto.hmac(code: code, message: Crypto.pairOkMessage(macId: macId, deviceId: id)).base64EncodedString(),
             ])
             host.pairingEnded(device: device, reason: "Paired with \(name).")
         }
+    }
+
+    /// A replacement phone takes over a paired phone's place, proving with the old phone's recovery
+    /// key (from its backup) that it may. The old keys stop working here and now, and the recovery
+    /// key is replaced too, so the same backup can't be used a second time.
+    private func restore(_ req: [String: Any], _ reply: Reply) {
+        guard let host, let oldId = req["keyId"] as? String,
+              let old = store.config.devices.first(where: { $0.id == oldId }) else { reply(fail("not_paired")); return }
+        guard let stored = old.recoveryKey else {
+            host.log("Refused a backup restore for \(old.name): it was not allowed when that phone was paired")
+            reply(fail("no_restore")); return
+        }
+        guard let authKey = req["authKey"] as? String, let deviceKey = req["deviceKey"] as? String,
+              let recoveryKey = req["recoveryKey"] as? String, let sig = req["sig"] as? String,
+              Crypto.isValidPublicKey(authKey), Crypto.isValidPublicKey(deviceKey), Crypto.isValidPublicKey(recoveryKey),
+              Set([authKey, deviceKey, recoveryKey]).count == 3,
+              let newId = Crypto.deviceId(authKeyB64: authKey, deviceKeyB64: deviceKey), newId != oldId,
+              !store.config.devices.contains(where: { $0.id == newId }) else {
+            reply(fail("bad_request")); return
+        }
+        let message = Crypto.restoreMessage(macId: store.config.macId, oldId: oldId, authKey: authKey,
+                                            deviceKey: deviceKey, recoveryKey: recoveryKey)
+        guard Crypto.verify(publicKeyB64: stored, message: message, signatureB64: sig) else {
+            host.log("Rejected a backup restore for \(old.name): bad signature" + (currentPeer.isEmpty ? "" : " from \(currentPeer)"))
+            reply(fail("bad_signature")); return
+        }
+        let name = (req["name"] as? String).map(Crypto.cleanName) ?? old.name
+        let replacement = PairedDevice(id: newId, name: name, authKey: authKey, deviceKey: deviceKey,
+                                       addedAt: old.addedAt, recoveryKey: recoveryKey, restoredAt: now())
+        let saved = store.commit { cfg in
+            cfg.devices = cfg.devices.map { $0.id == oldId ? replacement : $0 }
+        }
+        guard saved else {
+            host.log("A backup restore for \(old.name) could not be saved")
+            reply(fail("unavailable")); return
+        }
+        // Whatever the old phone had in flight is void: its challenges, and an unlock waiting to type
+        // (that one notices by itself, because its phone is no longer in the list).
+        nonces = nonces.filter { $0.value.device != oldId }
+        lastSeen[oldId] = nil
+        host.log("\(old.name) was moved to a new phone from its backup: now \(name) (\(Crypto.fingerprint(newId)))"
+                 + (currentPeer.isEmpty ? "" : ", from \(currentPeer)"))
+        reply(["ok": true, "keyId": newId, "macName": macName])
+        host.phoneRestored(name: name, fingerprint: Crypto.fingerprint(newId))
     }
 }

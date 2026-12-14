@@ -65,6 +65,15 @@
                 android:text="@string/pair"
                 android:textColor="@color/btn_primary_text"
                 app:backgroundTint="@color/btn_primary_bg" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/restoreButton"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="@string/restore_from_backup"
+                android:textColor="#FFFFFFFF" />
         </LinearLayout>
 
         <!-- Shown once paired: laid out like the Mac's lock screen -->
@@ -76,6 +85,22 @@
             android:orientation="vertical"
             android:paddingHorizontal="28dp"
             android:paddingBottom="28dp">
+
+            <!-- One chip per paired Mac; hidden while there is only one. -->
+            <HorizontalScrollView
+                android:id="@+id/macBarScroll"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:scrollbars="none"
+                android:visibility="gone">
+
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/macBar"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    app:singleLine="true" />
+            </HorizontalScrollView>
 
             <LinearLayout
                 android:layout_width="wrap_content"

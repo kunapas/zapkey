@@ -34,8 +34,8 @@ the menu bar and a setup window walks through:
    Accessibility. Needed to type at the lock screen.
 3. **Pair a Phone** — shows a 6-digit code. Before a phone is added, macOS asks you to prove you
    are the Mac's owner (Touch ID or your login password), so someone who finds the Mac unlocked
-   can't pair their own phone with a click. Up to five phones; a sixth is refused until you
-   remove one.
+   can't pair their own phone with a click. A Mac works with one phone at a time: pairing another
+   replaces the one already there, and the Allow window names the phone that will stop working.
 
 Without a saved password ZapKey still locks and wakes the Mac; it just can't unlock it. **Forget
 Saved Mac Password…** in the menu removes the password from the Keychain at any time.
@@ -131,6 +131,59 @@ engine on macOS, without Xcode.
   contains the Mac's hardware address and is a broadcast, so it is sent only on the Wi-Fi network
   where the phone last reached the Mac.
 
+## Several Macs
+
+One phone can be paired with several Macs (up to 12), and each Mac is paired with that one phone
+only. Install ZapKey on each Mac, then on the phone tap **+ Add Mac** in the row at the top of the
+main screen (or **Add another Mac** in the menu) and pair as before.
+
+- The pairing screen offers only Macs this phone isn't paired with yet. A Mac appears there only
+  while the ZapKey app is running on it; **Search again** looks afresh. Macs it can see on the
+  Wi-Fi that don't have ZapKey running are listed underneath, so you can tell "ZapKey isn't on
+  that Mac yet" from "that Mac isn't on this network".
+- **The app always opens on the Mac you unlocked last**, with the fingerprint prompt ready if that
+  Mac is locked, exactly as with a single Mac. The Quick Settings tile unlocks that same Mac.
+- **To use a different Mac**, tap its name in the row at the top of the screen, or choose
+  **Switch Mac** from the menu. The screen (status, wallpaper, buttons) then belongs to that Mac,
+  and if it is locked the fingerprint prompt is offered straight away. Once you unlock it, it
+  becomes the Mac the app opens on.
+- A Mac you only looked at, without unlocking, doesn't change what the app opens on next time.
+- Each Mac gets its own pair of keys on the phone, so nothing one Mac knows works on another.
+- **Unpair this Mac** removes only the Mac on screen.
+
+## Backing up your paired Macs
+
+**Back up and restore** in the phone's menu makes one encrypted file that can move all your
+paired Macs to a new phone, or bring them back after a reset, without pairing each one again.
+
+**Making a backup**
+
+1. Choose a password of at least 12 characters, or tap **Suggest one** for a random one. Keep it
+   in a password manager: a forgotten password cannot be recovered, by anyone.
+2. Confirm with your fingerprint. The phone's secure key store will not release what a backup
+   needs without it.
+3. Choose where to save the file. The phone's own file picker is used, so it can go on the phone,
+   to Google Drive, or to any other storage app you have. ZapKey never talks to a cloud service.
+
+**Restoring**
+
+1. On the new phone, open **Restore from a backup**, pick the file and enter the password.
+2. Confirm with a fingerprint on the new phone.
+3. Open ZapKey on Wi-Fi near each Mac once. That is when the Mac is told; until then the old
+   phone still works with it.
+
+**What a restore does**
+
+- It *moves* the Macs. As soon as a Mac accepts the new phone, the old phone stops working with
+  it, and that Mac shows a notice saying it was moved.
+- A backup works once per Mac. After a Mac has moved, that file can no longer take it over; make
+  a new backup on the new phone.
+- A Mac is included only if its owner left **Let this phone be moved to a new phone from its
+  encrypted backup** ticked when pairing. Macs paired before version 1.1 are not included until
+  you unpair and pair them again, with ZapKey 1.1 on the Mac.
+- Removing a phone on the Mac (ZapKey menu > Paired Phones) also makes its backups useless for
+  that Mac.
+
 ## Limits to know about
 
 - Phone and Mac must be on the same Wi-Fi / local network.
@@ -147,7 +200,8 @@ engine on macOS, without Xcode.
 - If you change your Mac password, update it in the ZapKey menu. ZapKey checks the saved
   password still matches before typing it, so it never types a stale one.
 - If you add a fingerprint on the phone (or remove them all), Android makes the unlock key
-  unusable. Unpair and pair again.
+  unusable, along with the key that protects backups. Restore your last backup, or unpair and
+  pair again.
 
 ## If the phone can't find the Mac
 
@@ -168,8 +222,9 @@ engine on macOS, without Xcode.
 
 - Your Mac password is stored only on the Mac, in the login Keychain. It never goes to the phone or
   over the network.
-- The phone stores no secret that can be copied off it: both keys are generated inside the Android
-  Keystore and are not exportable.
+- The keys that unlock and lock a Mac cannot be copied off the phone: they are generated inside
+  the Android Keystore and are not exportable. The one thing that can leave the phone is the
+  recovery key, and only inside the encrypted backup you choose to make (see below).
 - Lock, unlock, wake and profile requests are signed over a single-use challenge bound to the
   action, so a message the Mac has received cannot be replayed or turned from "lock" into
   "unlock". A challenge lasts 30 seconds and is cancelled as soon as the Mac acts on a request or
@@ -196,12 +251,35 @@ engine on macOS, without Xcode.
 - Pair on a network you trust and compare the fingerprint shown on both screens before clicking
   Allow.
 - Anyone who can pass the phone's biometric check can unlock the Mac. Remove a lost
-  phone from the ZapKey menu > Paired Phones.
+  phone from the ZapKey menu > Paired Phone.
+- A Mac trusts one phone at a time. Pairing a new phone replaces the old one, which is shown by
+  name in the Allow window and needs the owner check like any pairing.
 - The Mac app writes a log of lock/unlock/pairing events, including failed pairing attempts, to
   `~/Library/Logs/ZapKey.log`. It is readable only by you and kept to about 2 MB (the current
   file and the one before it). "In contact" lines come from unsigned status checks, so they show
   that something used the phone's id, not proof that it was the phone.
 - The app on the Releases page is a development (debug) build, not a signed production release.
+
+### How the backup is protected
+
+- **The unlock keys are never in the backup.** They are made inside the Android Keystore and
+  cannot be copied out. The backup holds one separate *recovery key*; each Mac was given its
+  public half at pairing. On the new phone that key signs, for each Mac, an instruction to replace
+  the old phone's keys with new ones made in the new phone's Keystore. The Mac checks the
+  signature, swaps the keys, replaces the recovery key too, logs it and tells you.
+- **The file** is encrypted with AES-256-GCM under a key stretched from your password with
+  PBKDF2-HMAC-SHA256 (600,000 rounds, a fresh random salt each time). The header is authenticated
+  as well, so nothing in the file can be changed without the password.
+- **On the phone** the recovery key is stored encrypted under a Keystore key that works only
+  right after a biometric match, so making a backup always takes your fingerprint.
+- **What this cannot do.** Anyone who has both the file and its password can take over your Macs
+  from their own phone, with their own fingerprint: a fingerprint cannot be the key to a file
+  opened on another phone, because it never leaves the phone it was enrolled on. The file is only
+  as strong as its password, which is why short ones are refused and a random one is offered. If
+  a takeover happens, your own phone stops working with that Mac and the Mac shows a notice:
+  remove the phone under Paired Phones at once.
+- If you would rather not have this at all for a Mac, untick the box when pairing it. Pairing
+  that Mac again by hand is then the only way to move it.
 
 ## Tests
 

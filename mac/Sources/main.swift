@@ -280,18 +280,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
         if !LockControl.accessibilityGranted {
             _ = action("Grant Accessibility Access…", #selector(grantAccessibility))
         }
-        _ = action("Pair a Phone…", #selector(startPairing))
+        _ = action(store.config.devices.isEmpty ? "Pair a Phone…" : "Pair a Different Phone…", #selector(startPairing))
 
         let devices = store.config.devices
         if !devices.isEmpty {
-            let parent = NSMenuItem(title: "Paired Phones", action: nil, keyEquivalent: "")
+            let parent = NSMenuItem(title: devices.count == 1 ? "Paired Phone" : "Paired Phones", action: nil, keyEquivalent: "")
             let submenu = NSMenu()
             let formatter = RelativeDateTimeFormatter()
             for device in devices {
                 let seen = engine.lastSeen[device.id].map {
                     Date().timeIntervalSince($0) < 15 ? "in contact now" : "last seen \(formatter.localizedString(for: $0, relativeTo: Date()))"
                 } ?? "not seen since ZapKey started"
-                let line = NSMenuItem(title: "\(device.name) — \(seen)", action: nil, keyEquivalent: "")
+                let line = NSMenuItem(title: "\(device.name) — \(seen)" + (device.recoveryKey == nil ? "" : " · backup restore allowed"),
+                                      action: nil, keyEquivalent: "")
                 line.isEnabled = false
                 submenu.addItem(line)
                 let item = NSMenuItem(title: "Remove \(device.name)  (\(Crypto.fingerprint(device.id)))",
@@ -508,7 +509,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
 
     func performWake() { LockControl.wakeDisplay() }
 
-    func confirmPairing(name: String, fingerprint: String, completion: @escaping (Bool) -> Void) {
+    func confirmPairing(name: String, fingerprint: String, offersRestore: Bool, replacing: [String],
+                        completion: @escaping (Bool, Bool) -> Void) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Pair with “\(name)”?"
@@ -521,19 +523,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
             and will be told the Mac's name and network hardware address. You will be asked to prove \
             you are this Mac's owner.
             """
+        if !replacing.isEmpty {
+            // One phone per Mac: say plainly which one is about to stop working.
+            let names = replacing.map { "“\($0)”" }.joined(separator: " and ")
+            alert.informativeText += "\n\nThis Mac works with one phone at a time. \(names) is paired now and will stop working with this Mac."
+        }
         let share = NSButton(checkboxWithTitle: "Also show my wallpaper, picture, name and Mac details on paired phones",
                              target: nil, action: nil)
         share.state = sharePersonal ? .on : .off
-        alert.accessoryView = share
+        // Offered only when the phone asks for it. Whoever holds the phone's backup file and its
+        // password can then take this phone's place without coming to the Mac, so it is a choice.
+        let restore = NSButton(checkboxWithTitle: "Let this phone be moved to a new phone from its encrypted backup",
+                               target: nil, action: nil)
+        restore.state = .on
+        restore.isHidden = !offersRestore
+        let options = NSStackView(views: offersRestore ? [share, restore] : [share])
+        options.orientation = .vertical
+        options.alignment = .leading
+        options.spacing = 6
+        options.setFrameSize(options.fittingSize)
+        alert.accessoryView = options
         alert.addButton(withTitle: "Don't Allow")
         alert.addButton(withTitle: "Allow…")
-        guard alert.runModal() == .alertSecondButtonReturn else { completion(false); return }
+        guard alert.runModal() == .alertSecondButtonReturn else { completion(false, false); return }
         let wantsSharing = share.state == .on
+        let allowRestore = offersRestore && restore.state == .on
         // A click is not enough to hand out the ability to unlock: macOS confirms it is the owner.
         Owner.confirm(reason: "pair “\(name)” so that it can unlock this Mac") { [weak self] ok in
             if ok, let self, wantsSharing != self.sharePersonal { self.sharePersonal = wantsSharing }
             if !ok { self?.log("Pairing with \(name) stopped: the Mac's owner was not confirmed") }
-            completion(ok)
+            completion(ok, ok && allowRestore)
+        }
+    }
+
+    func phoneRestored(name: String, fingerprint: String) {
+        updateAwakeKeeper()
+        // Said out loud, not only logged: if this wasn't you, someone has your backup and its password.
+        // Shown after this request has been fully dealt with, since the notice waits for a click.
+        DispatchQueue.main.async { [weak self] in
+            self?.notify("A paired phone was moved to a new phone",
+                         "“\(name)” (\(fingerprint)) was restored from its backup and has taken the place of the phone that was paired before, which no longer works with this Mac.\n\nIf you didn't do this, remove it now: ZapKey menu > Paired Phones.")
         }
     }
 

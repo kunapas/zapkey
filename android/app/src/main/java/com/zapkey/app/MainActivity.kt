@@ -27,15 +27,24 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var settings: AppSettings
+    /** The Mac on screen: its details, the connection to it and its cached pictures. */
     private lateinit var prefs: Prefs
     private lateinit var link: MacLink
     private lateinit var profile: ProfileStore
+    /** Goes up whenever the screen turns to another Mac, so a late answer about the last one is dropped. */
+    private var generation = 0
+    /** When each restored Mac was last sent its hand-over statements (elapsed time), by slot. */
+    private val restoreTriedAt = ConcurrentHashMap<String, Long>()
     /** Lock / unlock requests. */
     private val io = Executors.newSingleThreadExecutor()
     /** Background status checks and profile downloads, kept off the action thread. */
@@ -43,6 +52,8 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
 
     private lateinit var toolbar: MaterialToolbar
+    private lateinit var macBar: ChipGroup
+    private lateinit var macBarScroll: View
     private lateinit var unpairedView: View
     private lateinit var pairedView: View
     private lateinit var wallpaper: ImageView
@@ -75,6 +86,8 @@ class MainActivity : AppCompatActivity() {
     private var resumed = false
     /** The fingerprint prompt is offered automatically once per visit to the app. */
     private var autoOffered = false
+    /** True when the app is being opened, as opposed to carrying on: it then shows the last unlocked Mac. */
+    private var freshVisit = true
     /** Action requested from outside the app (the Quick Settings tile). */
     private var requestedAction: String? = null
     /** True when `message` is showing a setup problem reported by the Mac. */
@@ -107,11 +120,17 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
-        prefs = Prefs(this)
-        link = MacLink(applicationContext, prefs)
-        profile = ProfileStore(applicationContext)
+        settings = AppSettings(this)
+        Macs.migrate(this)
+        // Pairing details without the keys (app data copied from another phone, or keys erased by
+        // Android) are not a pairing: drop them instead of showing a Mac this phone can't unlock.
+        val lost = Macs.all(this).filter { mac -> try { !Keys.complete(mac.slot) } catch (e: Exception) { false } }
+            .map { Macs.forget(this, it.slot); it.macName }
+        use(Macs.current(this))
 
         toolbar = findViewById(R.id.toolbar)
+        macBar = findViewById(R.id.macBar)
+        macBarScroll = findViewById(R.id.macBarScroll)
         unpairedView = findViewById(R.id.unpaired)
         pairedView = findViewById(R.id.paired)
         wallpaper = findViewById(R.id.wallpaper)
@@ -131,15 +150,21 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.pairButton).setOnClickListener {
             startActivity(Intent(this, PairActivity::class.java))
         }
+        findViewById<View>(R.id.restoreButton).setOnClickListener {
+            startActivity(Intent(this, BackupActivity::class.java))
+        }
         unlockButton.setOnClickListener { start("unlock") }
         lockButton.setOnClickListener { start("lock") }
         toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.menu_auto -> {
-                    prefs.autoPrompt = !prefs.autoPrompt
-                    item.isChecked = prefs.autoPrompt
+                    settings.autoPrompt = !settings.autoPrompt
+                    item.isChecked = settings.autoPrompt
                     true
                 }
+                R.id.menu_switch -> { showMacPicker(); true }
+                R.id.menu_add -> { startActivity(Intent(this, PairActivity::class.java)); true }
+                R.id.menu_backup -> { startActivity(Intent(this, BackupActivity::class.java)); true }
                 R.id.menu_unpair -> { confirmUnpair(); true }
                 R.id.menu_support -> { openSupportPage(); true }
                 else -> false
@@ -149,31 +174,105 @@ class MainActivity : AppCompatActivity() {
 
         // The Mac's name, the owner's name and picture shouldn't linger in the recent-apps view.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
-        // Pairing details without the keys (app data copied from another phone, or keys erased by
-        // Android) are not a pairing: start clean instead of showing someone else's Mac.
-        if (prefs.paired && !keysComplete()) {
-            forgetPairing()
-            message.text = "This phone no longer has its key for your Mac, so it has been unpaired. " +
+        if (lost.isNotEmpty()) {
+            message.text = "This phone no longer has its key for ${lost.joinToString(", ")}, so it has been unpaired. " +
                 "Pair again, and remove the old entry on the Mac (ZapKey menu > Paired Phones)."
         }
     }
 
-    private fun keysComplete(): Boolean = try { Keys.complete() } catch (e: Exception) { false }
-
-    /** Erases the keys, the pairing details and the cached pictures. False if a key survived. */
-    private fun forgetPairing(): Boolean {
-        try { Keys.delete() } catch (e: Exception) { /* checked below */ }
-        val keysGone = try { !Keys.exist() } catch (e: Exception) { false }
-        // The lock keeps a profile download that is still finishing from writing after this.
-        synchronized(ProfileStore.LOCK) {
-            prefs.clearPairing()
-            profile.clear()
-        }
+    /** Points the screen at one Mac (or at none) and forgets what was known about the last one. */
+    private fun use(mac: Prefs) {
+        generation++
+        prefs = mac
+        link = MacLink(applicationContext, mac)
+        profile = ProfileStore(applicationContext, mac.slot)
         shownProfileHash = null
+        profileTriedAt = 0L
+        polling = false
         reachable = false
+        asleep = false
         failedPolls = 0
         wakingUntil = 0L
         wakeTried = false
+        issueShown = false
+    }
+
+    /**
+     * Decides which Mac the screen shows. Each time the app is opened that is the Mac unlocked most
+     * recently (or one just paired or restored), so the usual unlock is always one touch away.
+     * A different Mac picked from the row or the menu stays on screen until the app is left.
+     */
+    private fun syncMacs() {
+        val shown = Macs.all(this).firstOrNull { it.slot == prefs.slot }
+        if (busy && shown != null) return
+        val wanted = if (freshVisit || shown == null) Macs.current(this) else shown
+        freshVisit = false
+        if (wanted.slot != prefs.slot || wanted.paired != prefs.paired) {
+            use(wanted)
+            message.text = ""
+        }
+    }
+
+    /**
+     * The row at the top of the main screen: one name per paired Mac (tap to turn to it) and, at
+     * the end, "+ Add Mac". Always shown once a Mac is paired, so pairing a second one and
+     * choosing between them never means hunting through the menu.
+     */
+    private fun buildMacBar() {
+        val macs = Macs.all(this)
+        macBarScroll.visibility = if (macs.isNotEmpty()) View.VISIBLE else View.GONE
+        macBar.removeAllViews()
+        if (macs.isEmpty()) return
+        for (mac in macs) {
+            val chip = layoutInflater.inflate(R.layout.chip_mac, macBar, false) as Chip
+            chip.text = mac.macName
+            chip.isChecked = mac.slot == prefs.slot
+            chip.setOnClickListener { choose(mac.slot) }
+            macBar.addView(chip)
+        }
+        if (macs.size < Macs.MAX) {
+            val add = layoutInflater.inflate(R.layout.chip_add_mac, macBar, false) as Chip
+            add.setOnClickListener { if (!busy) startActivity(Intent(this, PairActivity::class.java)) }
+            macBar.addView(add)
+        }
+    }
+
+    /**
+     * Turns the screen to another Mac. Picking a Mac means wanting to act on it, so if it is locked
+     * the fingerprint prompt is offered just as when the app is opened.
+     */
+    private fun choose(slot: String) {
+        val mac = Prefs(this, slot)
+        if (!busy && slot != prefs.slot && mac.paired) {
+            use(mac)
+            message.text = ""
+            autoOffered = false
+        }
+        render()
+    }
+
+    /** The same choice as the row of names, as a list: easier to find, and to read with long names. */
+    private fun showMacPicker() {
+        val macs = Macs.all(this)
+        if (macs.size < 2) return
+        val names = macs.map { mac ->
+            val person = mac.userName
+            if (person.isEmpty()) mac.macName else "${mac.macName}  ·  $person"
+        }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.menu_switch)
+            .setSingleChoiceItems(names, macs.indexOfFirst { it.slot == prefs.slot }) { dialog, which ->
+                dialog.dismiss()
+                choose(macs[which].slot)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Erases this phone's keys, pairing details and pictures for the Mac on screen. False if a key survived. */
+    private fun forgetPairing(): Boolean {
+        val keysGone = Macs.forget(this, prefs.slot)
+        use(Macs.current(this))
         return keysGone
     }
 
@@ -191,6 +290,7 @@ class MainActivity : AppCompatActivity() {
             val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
             getSystemService(ConnectivityManager::class.java).registerNetworkCallback(wifi, networkCallback)
         } catch (e: Exception) { /* polling still covers it */ }
+        syncMacs()
         render()
         handler.removeCallbacks(pollTick)
         handler.postDelayed(pollTick, 2500L)
@@ -208,6 +308,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         autoOffered = false
+        freshVisit = true
     }
 
     override fun onDestroy() {
@@ -222,12 +323,15 @@ class MainActivity : AppCompatActivity() {
         val paired = prefs.paired
         unpairedView.visibility = if (paired) View.GONE else View.VISIBLE
         pairedView.visibility = if (paired) View.VISIBLE else View.GONE
-        toolbar.menu.findItem(R.id.menu_auto)?.apply { isVisible = paired; isChecked = prefs.autoPrompt }
+        toolbar.menu.findItem(R.id.menu_auto)?.apply { isVisible = paired; isChecked = settings.autoPrompt }
         toolbar.menu.findItem(R.id.menu_unpair)?.isVisible = paired
+        toolbar.menu.findItem(R.id.menu_add)?.isVisible = paired
+        toolbar.menu.findItem(R.id.menu_switch)?.isVisible = Macs.all(this).size > 1
+        buildMacBar()
         applyProfile()
         if (!paired || busy) return
 
-        val action = requestedAction ?: if (prefs.autoPrompt && !autoOffered) "auto" else null
+        val action = requestedAction ?: if (settings.autoPrompt && !autoOffered) "auto" else null
         requestedAction = null
         autoOffered = true
         if (!reachable) showSearching()
@@ -269,9 +373,21 @@ class MainActivity : AppCompatActivity() {
         // If the Mac doesn't answer at its known address, look it up by name straight away and then
         // on every 3rd attempt (a lookup takes a few seconds, so not every time).
         val rediscover = failedPolls % 3 == 0
+        val mac = link
+        val slot = prefs.slot
+        val asked = generation
         background.execute {
-            val reply = try { link.status(rediscover) } catch (e: Exception) { null }
+            var reply = try { mac.status(rediscover) } catch (e: Exception) { null }
+            // Restored from a backup and this Mac hasn't been told yet: tell it, then ask again.
+            if (reply?.optString("error") == "not_paired" && mac.hasRestoreToFinish) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - (restoreTriedAt[slot] ?: -60_000L) >= 30_000L) {
+                    restoreTriedAt[slot] = now
+                    try { if (mac.finishRestore()) reply = mac.status(false) } catch (e: Exception) { /* next time */ }
+                }
+            }
             runOnUiThread {
+                if (asked != generation) return@runOnUiThread   // the screen has turned to another Mac
                 polling = false
                 if (isFinishing || isDestroyed || busy || !prefs.paired) return@runOnUiThread
                 when {
@@ -296,17 +412,22 @@ class MainActivity : AppCompatActivity() {
         val now = SystemClock.elapsedRealtime()
         if (now - profileTriedAt < 20_000) return
         profileTriedAt = now
-        val pairedAs = prefs.keyId
+        // This Mac's own objects: the screen may turn to another Mac while this downloads.
+        val mac = prefs
+        val via = link
+        val pictures = profile
+        val pairedAs = mac.keyId
+        val asked = generation
         background.execute {
             try {
-                val fetched = link.fetchProfile() ?: return@execute
+                val fetched = via.fetchProfile() ?: return@execute
                 synchronized(ProfileStore.LOCK) {
-                    // Unpaired (or paired with another Mac) while this was downloading: drop it.
-                    if (prefs.keyId != pairedAs || pairedAs.isEmpty()) return@execute
-                    profile.save(fetched)
-                    prefs.saveProfile(fetched)
+                    // Unpaired (or replaced by a restore) while this was downloading: drop it.
+                    if (mac.keyId != pairedAs || pairedAs.isEmpty()) return@execute
+                    pictures.save(fetched)
+                    mac.saveProfile(fetched)
                 }
-                runOnUiThread { if (!isFinishing && !isDestroyed) applyProfile() }
+                runOnUiThread { if (!isFinishing && !isDestroyed && asked == generation) { shownProfileHash = null; applyProfile() } }
             } catch (e: Exception) {
                 // Cosmetic only; the next status check tries again.
             }
@@ -318,11 +439,14 @@ class MainActivity : AppCompatActivity() {
         busy = true
         setButtons(unlock = false, lock = false)
         if (!reachable) status.text = "Looking for ${prefs.macName}…"
+        val mac = link
+        val asked = generation
         io.execute {
-            val hello = try { link.hello() } catch (e: Exception) { null }
+            val hello = try { mac.hello() } catch (e: Exception) { null }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 busy = false
+                if (asked != generation) { render(); return@runOnUiThread }
                 if (hello == null) { failedPolls++; showSearching(); return@runOnUiThread }
                 if (!hello.optBoolean("ok")) { showRefused(hello.optString("error")); return@runOnUiThread }
                 val locked = hello.optBoolean("locked")
@@ -353,7 +477,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val signature = try {
-            Keys.authSignature()
+            Keys.authSignature(prefs.slot)
         } catch (e: KeyPermanentlyInvalidatedException) {
             message.text = "Your fingerprints changed since pairing, so the old key was erased. " +
                 "Unpair (menu, top right) and pair with your Mac again."
@@ -418,7 +542,7 @@ class MainActivity : AppCompatActivity() {
     private fun lock(hello: JSONObject) {
         val nonce = challenge(hello) ?: return
         val signed = try {
-            Keys.deviceSign(Proto.actMessage("lock", prefs.macId, nonce))
+            Keys.deviceSign(prefs.slot, Proto.actMessage("lock", prefs.macId, nonce))
         } catch (e: Exception) {
             message.text = "Couldn't use the phone's key. Unpair and pair again."
             return
@@ -451,8 +575,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendWakeSignal() {
         val context = applicationContext
+        val mac = prefs
         Thread {
-            try { Waker.send(context, prefs) } catch (e: Exception) { /* the next check reports it */ }
+            try { Waker.send(context, mac) } catch (e: Exception) { /* the next check reports it */ }
         }.start()
     }
 
@@ -463,7 +588,7 @@ class MainActivity : AppCompatActivity() {
     private fun wakeFully(hello: JSONObject) {
         val nonce = challenge(hello) ?: return
         val signed = try {
-            Keys.deviceSign(Proto.actMessage("wake", prefs.macId, nonce))
+            Keys.deviceSign(prefs.slot, Proto.actMessage("wake", prefs.macId, nonce))
         } catch (e: Exception) {
             return
         }
@@ -474,17 +599,22 @@ class MainActivity : AppCompatActivity() {
         busy = true
         setButtons(unlock = false, lock = false)
         status.text = when (action) { "unlock" -> "Unlocking…"; "wake" -> "Waking…"; else -> "Locking…" }
+        val mac = link
+        val asked = generation
         io.execute {
-            val reply = try { link.act(action, nonce, signature) } catch (e: Exception) { null }
+            val reply = try { mac.act(action, nonce, signature) } catch (e: Exception) { null }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 busy = false
+                if (asked != generation) { render(); return@runOnUiThread }
                 when {
                     reply == null -> { failedPolls++; showSearching() }
                     reply.optBoolean("ok") -> {
                         showState(reply.optBoolean("locked"))
                         if (reply.optString("result") == "unlocked") {
-                            prefs.unlockCount = prefs.unlockCount + 1
+                            // This is now the Mac the app opens on and the tile unlocks.
+                            settings.current = prefs.slot
+                            settings.unlockCount = settings.unlockCount + 1
                             maybeAskForTip()
                         }
                         message.text = when (reply.optString("result")) {
@@ -604,7 +734,13 @@ class MainActivity : AppCompatActivity() {
         wakeButton.visibility = View.GONE
         lockButton.visibility = View.VISIBLE
         setButtons(unlock = false, lock = false)
-        message.text = describe(error)
+        message.text = if (error == "not_paired" && link.hasRestoreToFinish) {
+            "${prefs.macName} hasn't accepted this phone's restored backup. Either ZapKey on that Mac needs " +
+                "updating, or the phone was removed there, or the backup was already restored to another phone. " +
+                "If updating doesn't help, unpair (menu, top right) and pair again."
+        } else {
+            describe(error)
+        }
     }
 
     /** Shows (or clears) a setup problem the Mac reports about itself. */
@@ -632,6 +768,7 @@ class MainActivity : AppCompatActivity() {
         "bad_signature" -> "The Mac rejected this phone's key. Unpair and pair again."
         "busy" -> "The Mac is already working on an unlock."
         "bad_request" -> "The ZapKey app on your Mac is older than this one. Update it on the Mac."
+        "no_restore" -> "Restoring from a backup wasn't allowed for this phone when it was paired with that Mac. Unpair and pair again."
         else -> "The Mac replied: $error"
     }
 
@@ -652,14 +789,14 @@ class MainActivity : AppCompatActivity() {
     private fun maybeAskForTip() {
         if (tipDialog?.isShowing == true) return
         val now = System.currentTimeMillis()
-        if (!TipReminder.due(prefs.tipped, prefs.unlockCount, prefs.tipAskedAt, now)) return
-        prefs.tipAskedAt = now
+        if (!TipReminder.due(settings.tipped, settings.unlockCount, settings.tipAskedAt, now)) return
+        settings.tipAskedAt = now
         tipDialog = MaterialAlertDialogBuilder(this)
             .setTitle(R.string.tip_title)
             .setMessage(R.string.tip_message)
             .setPositiveButton(R.string.menu_support) { _, _ -> openSupportPage() }
             .setNegativeButton(R.string.tip_done) { _, _ ->
-                prefs.tipped = true
+                settings.tipped = true
                 Toast.makeText(this, R.string.tip_thanks, Toast.LENGTH_SHORT).show()
             }
             .setNeutralButton(R.string.tip_later, null)
@@ -669,7 +806,8 @@ class MainActivity : AppCompatActivity() {
     private fun confirmUnpair() {
         MaterialAlertDialogBuilder(this)
             .setTitle("Unpair ${prefs.macName}?")
-            .setMessage("This erases the key on this phone. Also remove this phone on the Mac: ZapKey menu > Paired Phones.")
+            .setMessage("This erases this phone's key for ${prefs.macName}. Also remove this phone on that Mac: ZapKey menu > Paired Phones." +
+                (if (Macs.all(this).size > 1) "\n\nYour other Macs stay paired." else ""))
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Unpair") { _, _ ->
                 val keysGone = forgetPairing()

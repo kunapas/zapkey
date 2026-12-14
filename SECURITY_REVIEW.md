@@ -525,3 +525,24 @@ A second, independent report ("ZapKey production security review", 13 December 2
 | H1 | Request size check order | **Fixed** | Finished line length checked before parsing. | Compiles |
 
 Test totals after these changes: Mac 146 checks, iPhone core 27 checks, Android builds. The Mac app was then installed and used with a phone running the published v1.0 Android app: pairing, two locks and two unlocks at the real lock screen succeeded. The Android changes have not run on a phone, and the first-launch phone-list confirmation was exercised only on its Remove All path.
+
+## 17. Added in 1.1: several Macs per phone, and encrypted backup
+
+Two features were added after the reviews above. Neither has been independently reviewed; this section records what they change about the trust model so a later review can start from it.
+
+**Several Macs.** The phone keeps a separate settings file, key pair and picture cache per Mac ("slot"). Signing always uses the slot's own keys and the Mac identity stored in that slot, so a reply from one Mac cannot be answered with another Mac's key. An answer that arrives after the screen has turned to a different Mac is dropped.
+
+**Backup.** The unlock and lock keys stay non-exportable. A third key per phone, the recovery key, is generated in app memory, stored encrypted under an Android Keystore RSA key that requires a biometric match per use, and its public half is given to each Mac at pairing (covered by a second pairing proof so it cannot be substituted in transit). The backup file holds the recovery private key and the list of Macs, encrypted with AES-256-GCM under PBKDF2-HMAC-SHA256 (600,000 rounds, 16-byte salt, authenticated header). A new `restore` request, signed by the recovery key over the Mac id, the old phone id and the three new public keys, replaces a phone's entry on the Mac.
+
+What this adds to the attack surface, stated plainly:
+
+- **A restore needs no one at the Mac.** It deliberately bypasses the owner check that pairing requires (M4). The compensations are: the owner opts in per phone at pairing; a restore replaces the old phone, so the legitimate phone stops working and the takeover is noticed; the Mac shows a notice and logs it; the recovery key rotates, so a backup is single-use per Mac; removing the phone on the Mac voids its backups.
+- **The file is an offline-guessable secret.** Its strength is the password's. Twelve characters is the enforced minimum and a 120-bit random password is offered. PBKDF2 was used because it needs no added dependency; a memory-hard function (Argon2id) would resist guessing hardware better and is the obvious improvement.
+- **The recovery private key exists in app memory** when it is created, when a backup is made and when one is restored. Buffers are zeroed after use, which on a managed runtime is best effort.
+- **The biometric step at restore is a local gate, not cryptography**: on an attacker's own phone it is the attacker's fingerprint. Only the password protects the file.
+- **Until a Mac has been reached after a restore, the old phone still works with it**, and a second restore of the same file on another phone would race the first.
+- The open protocol findings still apply to the new request: the phone cannot authenticate the Mac (X1), so a restore statement can be captured by an impostor; it is useless to them (it only installs the new phone's public keys) but they can withhold it.
+
+Evidence: 23 Mac engine checks for pairing with a recovery key and for restore (wrong signer, wrong Mac, swapped keys, replay, old key after rotation, pending unlock, failed save, second-generation restore); 19 checks of the backup file format run against the built Android classes (wrong password, every header field tampered, truncation, size and iteration bounds); a cross-check in which pairing and restore requests produced by the Android code are accepted by the Mac engine. The upgrade was installed on a phone and the existing pairing migrated intact. **Not exercised on a device:** the Keystore-wrapped recovery key, the backup and restore screens, pairing a second Mac, the Mac's new pairing checkbox and restore notice.
+
+**One phone per Mac (added after the section above).** A Mac now trusts a single phone. Pairing another replaces it in one saved step: the Allow window names the phone that will stop working, the owner check applies as for any pairing, and the replaced phone's challenges and any unlock it had waiting are cancelled. A replacement that is declined, or that cannot be saved, leaves the existing phone paired. Evidence: 7 further Mac engine checks (176 in all). The Mac's replacement wording in the Allow window has not been seen on screen.

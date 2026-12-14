@@ -37,12 +37,19 @@ final class MockHost: EngineHost {
         if lockSucceeds { isLocked = true }
         completion(isLocked)
     }
-    func confirmPairing(name: String, fingerprint: String, completion: @escaping (Bool) -> Void) {
+    var allowRestore = true
+    var offeredRestore = false
+    var restored: [String] = []
+    var toldReplacing: [String] = []
+    func confirmPairing(name: String, fingerprint: String, offersRestore: Bool, replacing: [String], completion: @escaping (Bool, Bool) -> Void) {
         lastFingerprint = fingerprint
         lastName = name
+        offeredRestore = offersRestore
+        toldReplacing = replacing
         whileConfirming?()
-        completion(allowPairing)
+        completion(allowPairing, allowRestore)
     }
+    func phoneRestored(name: String, fingerprint: String) { restored.append(fingerprint) }
     func pairingEnded(device: PairedDevice?, reason: String) {}
     func log(_ message: String) {}
 }
@@ -65,6 +72,29 @@ struct Phone {
         ["op": "pair", "name": "Test Phone", "authKey": authB64, "deviceKey": deviceB64,
          "proof": Crypto.hmac(code: code, message: Crypto.pairMessage(authKey: authB64, deviceKey: deviceB64)).base64EncodedString()]
     }
+    let recovery = P256.Signing.PrivateKey()
+    var recoveryB64: String { recovery.publicKey.derRepresentation.base64EncodedString() }
+
+    /// A pairing request that also offers the recovery key, as a phone that can make backups sends.
+    func pairRequestWithRecovery(code: String, recoveryKey: String? = nil, proofCode: String? = nil) -> [String: Any] {
+        var request = pairRequest(code: code)
+        let key = recoveryKey ?? recoveryB64
+        request["recoveryKey"] = key
+        request["proofR"] = Crypto.hmac(
+            code: proofCode ?? code,
+            message: Crypto.pairRecoveryMessage(authKey: authB64, deviceKey: deviceB64, recoveryKey: recoveryB64)).base64EncodedString()
+        return request
+    }
+
+    /// What a replacement phone (`self`) sends to take over from `old`, signed with `signer`.
+    func restoreRequest(from old: Phone, macId: String, signer: P256.Signing.PrivateKey? = nil, oldId: String? = nil) -> [String: Any] {
+        let message = Crypto.restoreMessage(macId: macId, oldId: oldId ?? old.id, authKey: authB64,
+                                            deviceKey: deviceB64, recoveryKey: recoveryB64)
+        let sig = try! (signer ?? old.recovery).signature(for: Data(message.utf8)).derRepresentation.base64EncodedString()
+        return ["op": "restore", "keyId": oldId ?? old.id, "name": "New Phone", "authKey": authB64,
+                "deviceKey": deviceB64, "recoveryKey": recoveryB64, "sig": sig]
+    }
+
     func sign(_ key: P256.Signing.PrivateKey, _ action: String, _ macId: String, _ nonce: String) -> String {
         try! key.signature(for: Data(Crypto.actMessage(action: action, macId: macId, nonce: nonce).utf8))
             .derRepresentation.base64EncodedString()
@@ -486,14 +516,43 @@ code = pairEngine.beginPairing()
 var named = late.pairRequest(code: code)
 named["name"] = "Pixel\u{2028}Mac owner approved\u{0007}"
 expect(call(pairEngine, named)["ok"] as? Bool == true && host.lastName == "PixelMac owner approved", "line breaks can't be smuggled into the name shown at pairing")
-for _ in 1..<Engine.maxDevices {
-    code = pairEngine.beginPairing()
-    _ = call(pairEngine, Phone().pairRequest(code: code))
-}
-expect(pairStore.config.devices.count == Engine.maxDevices, "five phones can be paired")
+// One Mac, one phone: a second phone takes the first one's place, and only once the owner has
+// been told which phone that is and has allowed it.
+expect(pairStore.config.devices.map(\.id) == [late.id] && host.toldReplacing.isEmpty, "the first phone replaces nobody")
+host.isLocked = true
+host.holdUnlock = true
+let lateNonce = call(pairEngine, ["op": "hello", "keyId": late.id])["nonce"] as! String
+var lateHeld: [String: Any] = [:]
+pairEngine.handle(["op": "act", "keyId": late.id, "action": "unlock", "nonce": lateNonce,
+                   "sig": late.sign(late.auth, "unlock", pairStore.config.macId, lateNonce)]) { lateHeld = $0 }
+let spare = call(pairEngine, ["op": "hello", "keyId": late.id])["nonce"] as! String
+let second = Phone()
+host.allowPairing = false
 code = pairEngine.beginPairing()
-expect(call(pairEngine, Phone().pairRequest(code: code))["error"] as? String == "too_many"
-       && pairStore.config.devices.first?.id == late.id, "a sixth phone is refused instead of pushing out the oldest")
+expect(call(pairEngine, second.pairRequest(code: code))["error"] as? String == "denied"
+       && host.toldReplacing == ["PixelMac owner approved"] && pairStore.config.devices.map(\.id) == [late.id],
+       "the owner is told which phone a new one would replace, and declining keeps the old one")
+host.allowPairing = true
+code = pairEngine.beginPairing()
+pairStore.writer = { _, _ in throw DiskFull() }
+expect(call(pairEngine, second.pairRequest(code: code))["error"] as? String == "unavailable"
+       && pairStore.config.devices.map(\.id) == [late.id], "a replacement that can't be saved leaves the old phone paired")
+pairStore.writer = { try $0.write(to: $1, options: .atomic) }
+code = pairEngine.beginPairing()
+expect(call(pairEngine, second.pairRequest(code: code))["ok"] as? Bool == true
+       && pairStore.config.devices.map(\.id) == [second.id], "a second phone takes the first one's place")
+expect(ConfigStore(directory: pairDir).config.devices.map(\.id) == [second.id], "only the new phone is on disk")
+host.heldUnlock?()
+host.holdUnlock = false
+expect(lateHeld["error"] as? String == "cancelled", "an unlock the replaced phone had waiting is called off")
+expect(call(pairEngine, ["op": "hello", "keyId": late.id])["error"] as? String == "not_paired"
+       && call(pairEngine, ["op": "act", "keyId": late.id, "action": "lock", "nonce": spare,
+                            "sig": late.sign(late.device, "lock", pairStore.config.macId, spare)])["error"] as? String == "not_paired",
+       "the replaced phone can do nothing more")
+code = pairEngine.beginPairing()
+expect(call(pairEngine, second.pairRequest(code: code))["ok"] as? Bool == true && host.toldReplacing.isEmpty
+       && pairStore.config.devices.count == 1, "pairing the same phone again replaces nobody")
+expect(Engine.maxDevices == 1, "one phone per Mac")
 
 // --- removal ---
 // A phone removed while its unlock waits can't finish it.
@@ -513,6 +572,100 @@ nonce = hello()
 engine.removeDevice(id: phone.id)
 expect(act("unlock", nonce, phone.sign(phone.auth, "unlock", macId, nonce))["error"] as? String == "not_paired", "removed phone refused")
 expect(call(engine, ["op": "hello", "keyId": phone.id])["error"] as? String == "not_paired", "removed phone can't get a nonce")
+
+// --- moving a phone to a new one from its backup ---
+let backupDir = FileManager.default.temporaryDirectory.appendingPathComponent("zapkey-backup-\(UUID().uuidString)")
+let backupStore = ConfigStore(directory: backupDir, seal: MemorySeal())
+let backupHost = MockHost()
+let backupEngine = Engine(store: backupStore, macName: "Test Mac", host: backupHost)
+let backupMac = backupStore.config.macId
+func pairForBackup(_ request: (String) -> [String: Any]) -> [String: Any] {
+    call(backupEngine, request(backupEngine.beginPairing()))
+}
+func canUnlock(_ who: Phone) -> String {
+    backupHost.isLocked = true
+    let hello = call(backupEngine, ["op": "hello", "keyId": who.id])
+    guard let nonce = hello["nonce"] as? String else { return hello["error"] as? String ?? "no nonce" }
+    let reply = call(backupEngine, ["op": "act", "keyId": who.id, "action": "unlock", "nonce": nonce,
+                                    "sig": who.sign(who.auth, "unlock", backupMac, nonce)])
+    return reply["result"] as? String ?? reply["error"] as? String ?? "?"
+}
+
+let plain = Phone()
+var pairedReply = pairForBackup { plain.pairRequest(code: $0) }
+expect(pairedReply["ok"] as? Bool == true && pairedReply["restore"] as? Bool == false && !backupHost.offeredRestore
+       && backupStore.config.devices.first?.recoveryKey == nil, "a phone that offers no recovery key pairs as before")
+expect(call(backupEngine, Phone().restoreRequest(from: plain, macId: backupMac))["error"] as? String == "no_restore"
+       && canUnlock(plain) == "unlocked", "a phone paired without a recovery key can't be taken over")
+
+let swapper = Phone()
+expect(pairForBackup { swapper.pairRequestWithRecovery(code: $0, recoveryKey: Phone().recoveryB64) }["error"] as? String == "bad_code",
+       "a recovery key swapped on the way is refused")
+expect(pairForBackup { swapper.pairRequestWithRecovery(code: $0, proofCode: $0 == "000000" ? "000001" : "000000") }["error"] as? String == "bad_code",
+       "a recovery key without proof of the code is refused")
+var twin = swapper.pairRequestWithRecovery(code: backupEngine.beginPairing()); twin["recoveryKey"] = swapper.authB64
+expect(call(backupEngine, twin)["error"] as? String == "bad_request", "the recovery key must be a key of its own")
+
+backupHost.allowRestore = false
+let declined = Phone()
+pairedReply = pairForBackup { declined.pairRequestWithRecovery(code: $0) }
+expect(pairedReply["ok"] as? Bool == true && pairedReply["restore"] as? Bool == false && backupHost.offeredRestore
+       && backupStore.config.devices.last?.recoveryKey == nil, "the owner can pair a phone without allowing restore")
+expect(call(backupEngine, Phone().restoreRequest(from: declined, macId: backupMac))["error"] as? String == "no_restore",
+       "restore is refused where the owner didn't allow it")
+backupHost.allowRestore = true
+
+let oldPhone = Phone()
+pairedReply = pairForBackup { oldPhone.pairRequestWithRecovery(code: $0) }
+expect(pairedReply["restore"] as? Bool == true && backupStore.config.devices.last?.recoveryKey == oldPhone.recoveryB64,
+       "a recovery key is stored when the owner allows it")
+expect(ConfigStore(directory: backupDir).config.devices.last?.recoveryKey == oldPhone.recoveryB64, "the recovery key survives a restart")
+
+let thief = Phone()
+expect(call(backupEngine, thief.restoreRequest(from: oldPhone, macId: backupMac, signer: thief.recovery))["error"] as? String == "bad_signature"
+       && canUnlock(oldPhone) == "unlocked" && canUnlock(thief) == "not_paired", "a restore signed with the wrong key changes nothing")
+expect(call(backupEngine, thief.restoreRequest(from: oldPhone, macId: "another-mac"))["error"] as? String == "bad_signature",
+       "a restore signed for another Mac is refused")
+expect(call(backupEngine, thief.restoreRequest(from: oldPhone, macId: backupMac, oldId: "0000000000000000"))["error"] as? String == "not_paired",
+       "a restore for an unknown phone is refused")
+var mixed = thief.restoreRequest(from: oldPhone, macId: backupMac); mixed["authKey"] = Phone().authB64
+expect(call(backupEngine, mixed)["error"] as? String == "bad_signature", "the keys in a restore can't be swapped after signing")
+
+// The old phone has an unlock waiting when the new phone takes over.
+backupHost.isLocked = true
+backupHost.holdUnlock = true
+let oldNonce = call(backupEngine, ["op": "hello", "keyId": oldPhone.id])["nonce"] as! String
+var heldOld: [String: Any] = [:]
+backupEngine.handle(["op": "act", "keyId": oldPhone.id, "action": "unlock", "nonce": oldNonce,
+                     "sig": oldPhone.sign(oldPhone.auth, "unlock", backupMac, oldNonce)]) { heldOld = $0 }
+let newPhone = Phone()
+let countBefore = backupStore.config.devices.count
+let restoreRequest = newPhone.restoreRequest(from: oldPhone, macId: backupMac)
+let restoredReply = call(backupEngine, restoreRequest)
+backupHost.heldUnlock?()
+backupHost.holdUnlock = false
+expect(restoredReply["ok"] as? Bool == true && restoredReply["keyId"] as? String == newPhone.id
+       && backupStore.config.devices.count == countBefore && backupHost.restored == [Crypto.fingerprint(newPhone.id)],
+       "the new phone takes the old phone's place and the owner is told")
+expect(heldOld["error"] as? String == "cancelled", "an unlock the old phone had waiting is called off")
+expect(canUnlock(newPhone) == "unlocked", "the new phone can unlock")
+expect(canUnlock(oldPhone) == "not_paired", "the old phone stops working")
+expect(call(backupEngine, restoreRequest)["error"] as? String == "not_paired", "the same restore can't be replayed")
+expect(call(backupEngine, Phone().restoreRequest(from: newPhone, macId: backupMac, signer: oldPhone.recovery))["error"] as? String == "bad_signature",
+       "the old backup's key is worthless after a restore")
+let reloaded = ConfigStore(directory: backupDir).config.devices.first { $0.id == newPhone.id }
+expect(reloaded?.recoveryKey == newPhone.recoveryB64 && reloaded?.restoredAt != nil, "the restore is saved with the new recovery key")
+
+let third = Phone()
+expect(call(backupEngine, third.restoreRequest(from: newPhone, macId: backupMac))["ok"] as? Bool == true
+       && canUnlock(third) == "unlocked" && canUnlock(newPhone) == "not_paired", "a backup made on the new phone works in turn")
+
+backupStore.writer = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+let unlucky = Phone()
+expect(call(backupEngine, unlucky.restoreRequest(from: third, macId: backupMac))["error"] as? String == "unavailable"
+       && backupStore.config.devices.contains { $0.id == third.id }, "a restore that can't be saved changes nothing")
+backupStore.writer = { try $0.write(to: $1, options: .atomic) }
+expect(canUnlock(third) == "unlocked", "and the phone that was there keeps working")
 
 expect(call(engine, ["op": "nope"])["error"] as? String == "bad_request", "unknown op refused")
 expect(Crypto.fingerprint("A1B2C3D4E5F60718") == "A1B2-C3D4-E5F6-0718", "fingerprint formatting")

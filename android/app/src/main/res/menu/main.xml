@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:id="@+id/menu_auto" android:title="@string/menu_auto" android:checkable="true" />
+    <item android:id="@+id/menu_switch" android:title="@string/menu_switch" />
+    <item android:id="@+id/menu_add" android:title="@string/menu_add" />
     <item android:id="@+id/menu_unpair" android:title="@string/menu_unpair" />
+    <item android:id="@+id/menu_backup" android:title="@string/menu_backup" />
     <item android:id="@+id/menu_support" android:title="@string/menu_support" />
 </menu>
