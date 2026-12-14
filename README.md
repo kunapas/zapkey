@@ -21,12 +21,26 @@ Locking and waking use a second key that needs no fingerprint, so they are one t
 
 ## Set up the Mac
 
+**Download.** Get `ZapKey-mac.zip` from this repository's
+[Releases page](https://github.com/kunapas/zapkey/releases/latest). It runs on Apple-silicon and
+Intel Macs with macOS 13 or later.
+
+1. Open the zip and drag **ZapKey** into your **Applications** folder (do this before opening
+   it, so macOS remembers its permissions in the right place).
+2. Open it. macOS will refuse the first time, because the app is not signed with an Apple
+   Developer ID. Go to System Settings > Privacy & Security, scroll down to the line about
+   ZapKey and click **Open Anyway**, then confirm.
+3. A key icon appears in the menu bar and the setup window opens.
+
+**Or build it yourself** (needs Apple's Command Line Tools, `xcode-select --install`):
+
 ```bash
 mac/build.sh install
 ```
 
-This builds the app, copies it to `~/Applications/ZapKey.app` and opens it. A key icon appears in
-the menu bar and a setup window walks through:
+This builds the app, copies it to `~/Applications/ZapKey.app` and opens it.
+
+Either way, the setup window walks through:
 
 1. **Save Mac Password** — your login password, checked against your account and stored in your
    login Keychain.
@@ -57,9 +71,10 @@ the app is signed ad hoc and every rebuild has to be re-approved under Accessibi
 
 ## Set up the phone
 
-A ready-built app, `ZapKey.apk`, is on this repository's Releases page. Either copy that file to the phone and open it
-(Android will ask you to allow installing from that source), or install over USB with USB
-debugging switched on:
+A ready-built app, `ZapKey.apk`, is on this repository's
+[Releases page](https://github.com/kunapas/zapkey/releases/latest). Download it on the phone and
+open it; Android will ask you to allow installing from that source, and may warn that the
+developer is unknown. Or install over USB with USB debugging switched on:
 
 ```bash
 adb install -r ZapKey.apk
@@ -258,7 +273,9 @@ paired Macs to a new phone, or bring them back after a reset, without pairing ea
   `~/Library/Logs/ZapKey.log`. It is readable only by you and kept to about 2 MB (the current
   file and the one before it). "In contact" lines come from unsigned status checks, so they show
   that something used the phone's id, not proof that it was the phone.
-- The app on the Releases page is a development (debug) build, not a signed production release.
+- The downloads on the Releases page are development builds. The Android app is signed with a
+  debug key, and the Mac app is signed ad hoc and not notarised by Apple, which is why each
+  system asks you to approve it. Neither updates itself: to update, download the newer one.
 
 ### How the backup is protected
 
