@@ -11,12 +11,13 @@ lid-closed on external displays, where Touch ID is out of reach.
 
 1. The Mac app listens on the local network (TCP port 47600, advertised over Bonjour).
 2. The phone asks the Mac for a one-time random challenge.
-3. The phone shows the fingerprint prompt. A key held in the phone's secure hardware signs the
-   challenge — that key cannot sign anything without a fingerprint match.
+3. The phone shows the biometric prompt. A key in the Android Keystore signs the challenge — the
+   key is created so that it cannot sign without a fresh biometric match (a fingerprint, or face
+   unlock on phones where Android rates it as strong).
 4. The Mac checks the signature against the key it stored at pairing. If it is valid, the Mac wakes
    the display and types your login password into the lock screen.
 
-Locking uses a second key that needs no fingerprint, so it is one tap.
+Locking and waking use a second key that needs no fingerprint, so they are one tap.
 
 ## Set up the Mac
 
@@ -31,7 +32,13 @@ the menu bar and a setup window walks through:
    login Keychain.
 2. **Grant Accessibility Access** — switch on ZapKey in System Settings > Privacy & Security >
    Accessibility. Needed to type at the lock screen.
-3. **Pair a Phone** — shows a 6-digit code.
+3. **Pair a Phone** — shows a 6-digit code. Before a phone is added, macOS asks you to prove you
+   are the Mac's owner (Touch ID or your login password), so someone who finds the Mac unlocked
+   can't pair their own phone with a click. Up to five phones; a sixth is refused until you
+   remove one.
+
+Without a saved password ZapKey still locks and wakes the Mac; it just can't unlock it. **Forget
+Saved Mac Password…** in the menu removes the password from the Keychain at any time.
 
 Also choose **Open at Login** in the menu so it starts by itself.
 
@@ -68,7 +75,11 @@ cd android && ./gradlew assembleDebug
 
 Open ZapKey on the phone, tap **Pair with your Mac**, pick the Mac, type the 6-digit code. Both
 screens then show a fingerprint like `A1B2-C3D4-E5F6-0718` — click **Allow** on the Mac only if they
-match.
+match, then confirm you are the Mac's owner when macOS asks.
+
+The Allow window has a tick box for showing your wallpaper, account picture, name and Mac details
+on the phone. On a new setup it is off unless you tick it, and **Show My Wallpaper, Picture and Mac Details on
+Paired Phones** in the menu changes it later. With it off the phone shows only the Mac's name.
 
 ## iPhone
 
@@ -97,21 +108,28 @@ engine on macOS, without Xcode.
 ## Daily use
 
 - Open ZapKey on the phone. If the Mac is locked, the fingerprint prompt appears straight away.
-- The screen shows your Mac's wallpaper, your account picture and name, its chip, memory and
-  serial number (only the last 6 characters; the rest is masked on the Mac and never sent), and
-  whether the Mac is locked. It checks every few seconds; the buttons work only while the paired Mac is reachable and
+- The screen shows whether the Mac is locked and, if you allowed it when pairing, your Mac's
+  wallpaper, your account picture and name, its chip, memory and serial number (only the last 6
+  characters; the rest is masked on the Mac and never sent). It checks every few seconds; the buttons work only while the paired Mac is reachable and
   are greyed out otherwise (for example when the phone is off Wi-Fi).
 - The menu (top right) has **Buy me a coffee**, which opens the author's tip page in the
   browser. It is voluntary and unlocks nothing in the app.
+- After the 10th successful unlock, and then at most once every 14 days, a reminder offers the
+  same link. Tapping **I've already tipped** stops it for good. The app takes your word for it:
+  it has no way to check a payment.
 - Or add the **Unlock Mac** tile to Quick Settings (pull down, edit tiles) for one-swipe access.
-- **Lock Mac** locks the screen immediately.
+- **Lock Mac** locks the screen. The phone says "Locked" only after the Mac has seen its screen
+  lock; if macOS doesn't confirm it within a few seconds the phone says the lock failed. A lock
+  sent while an unlock is still in progress cancels that unlock.
 - **Wake Mac** appears when the Mac is asleep or its screens are off (the status then reads
   "Asleep"). A sleeping Mac on mains power still answers the phone for a few seconds at a time,
   so the phone asks it directly to wake fully and light its displays. It only wakes: the Mac
   stays locked until you tap Unlock. (Unlock on a sleeping Mac wakes it too, since a Mac can't
   be unlocked while asleep.)
 - If the Mac doesn't answer at all, Wake Mac appears in place of Lock Mac and sends the standard
-  Wake-on-LAN signal over Wi-Fi instead. Waking never unlocks anything by itself.
+  Wake-on-LAN signal over Wi-Fi instead. Waking never unlocks anything by itself. The signal
+  contains the Mac's hardware address and is a broadcast, so it is sent only on the Wi-Fi network
+  where the phone last reached the Mac.
 
 ## Limits to know about
 
@@ -128,8 +146,8 @@ engine on macOS, without Xcode.
 - After a restart, log in with the keyboard once; ZapKey starts after login.
 - If you change your Mac password, update it in the ZapKey menu. ZapKey checks the saved
   password still matches before typing it, so it never types a stale one.
-- If you add or remove a fingerprint on the phone, Android erases the unlock key. Unpair and pair
-  again.
+- If you add a fingerprint on the phone (or remove them all), Android makes the unlock key
+  unusable. Unpair and pair again.
 
 ## If the phone can't find the Mac
 
@@ -142,8 +160,9 @@ engine on macOS, without Xcode.
   and `~/Library/Logs/ZapKey.log` records each time a phone turns up after a gap, with its address.
   If the Mac shows no contact, the phone's requests are not arriving: check both are on the same
   network (not a guest network, which usually blocks devices from seeing each other).
-- The phone always talks to the Mac over Wi-Fi, even when a VPN or mobile data is its main
-  connection.
+- The phone talks to the Mac over Wi-Fi (or Ethernet) only, including when pairing, even when a
+  VPN or mobile data is its main connection. With no Wi-Fi it sends nothing. The Mac accepts
+  connections from its local network only.
 
 ## Security notes
 
@@ -151,17 +170,38 @@ engine on macOS, without Xcode.
   over the network.
 - The phone stores no secret that can be copied off it: both keys are generated inside the Android
   Keystore and are not exportable.
-- Every request is signed over a single-use challenge bound to the action and to this Mac, so a
-  captured message cannot be replayed or turned from "lock" into "unlock".
-- Lock, unlock and status messages are signed but not encrypted, because nothing secret is in
-  them. Someone on your network can see that a lock or unlock happened.
-- The wallpaper, account picture and your name are encrypted in transit (one-time ECDH keys,
-  AES-256-GCM) and only sent to a paired phone.
+- Lock, unlock, wake and profile requests are signed over a single-use challenge bound to the
+  action, so a message the Mac has received cannot be replayed or turned from "lock" into
+  "unlock". A challenge lasts 30 seconds and is cancelled as soon as the Mac acts on a request or
+  its screen locks.
+- Status checks are **not** signed and nothing except the profile is encrypted. Someone on your
+  network can see the Mac's name, whether it is locked or asleep, and each lock or unlock; having
+  seen one of the phone's messages, they can also ask the Mac for its lock state themselves.
+- The phone does not yet verify that the computer answering is your Mac. On a network you don't
+  control, another device could pose as it and show a false "Locked" or "Unlocked".
+- ZapKey is built for personal use on a network you trust (your home Wi-Fi). It has not been
+  hardened for offices, shared or public networks.
+- The wallpaper, account picture and your name are sent only if you chose to share them, only to
+  a paired phone, and encrypted in transit (one-time ECDH keys, AES-256-GCM).
+- The Mac keeps a fingerprint of its list of paired phones in the Keychain. If the list file is
+  edited or replaced with an old copy outside ZapKey, no phone on it works until you confirm the
+  list and prove you are the Mac's owner. A phone you remove is blocked at once; if the removal
+  can't be saved to disk, ZapKey tells you and refuses all phones until it can.
+- Typing the password is the weakest step: macOS offers apps no way to hand a password to the
+  lock screen directly, so ZapKey types it as keystrokes. It types only while the screen is
+  locked and your session is the one on screen, re-checks before every few characters and before
+  Return, and stops if anything changes. That narrows the risk of the password reaching another
+  window; it cannot remove it. If that is not acceptable, use **Forget Saved Mac Password…** and
+  keep ZapKey for locking and waking only.
 - Pair on a network you trust and compare the fingerprint shown on both screens before clicking
   Allow.
-- Anyone who can unlock your phone with an enrolled fingerprint can unlock the Mac. Remove a lost
+- Anyone who can pass the phone's biometric check can unlock the Mac. Remove a lost
   phone from the ZapKey menu > Paired Phones.
-- The Mac app writes a log of lock/unlock/pairing events to `~/Library/Logs/ZapKey.log`.
+- The Mac app writes a log of lock/unlock/pairing events, including failed pairing attempts, to
+  `~/Library/Logs/ZapKey.log`. It is readable only by you and kept to about 2 MB (the current
+  file and the one before it). "In contact" lines come from unsigned status checks, so they show
+  that something used the phone's id, not proof that it was the phone.
+- The app on the Releases page is a development (debug) build, not a signed production release.
 
 ## Tests
 

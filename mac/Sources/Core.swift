@@ -35,37 +35,94 @@ struct Config: Codable {
     var devices: [PairedDevice]
 }
 
+/// Keeps a fingerprint of the saved phone list somewhere other programs running as the same user
+/// can't quietly rewrite (the Keychain in the app, memory in tests). Without it, anything able to
+/// edit the settings file could add a phone of its own.
+protocol TrustSeal {
+    func read() -> Data?
+    func write(_ digest: Data) -> Bool
+}
+
 final class ConfigStore {
     static let defaultPort: UInt16 = 47600
     let url: URL
     private(set) var config: Config
+    private let seal: TrustSeal?
+    /// Phones found on disk that the seal doesn't vouch for: the file was changed outside ZapKey, or
+    /// it was written by a version that had no seal. They can do nothing until the owner keeps them.
+    private(set) var unverified: [PairedDevice] = []
+    /// True while the latest change is not safely on disk (it would be undone by a restart).
+    private(set) var unsaved = false
+    /// How the file is written; replaced in tests to imitate a full or read-only disk.
+    var writer: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
 
-    init(directory: URL) {
+    init(directory: URL, seal: TrustSeal? = nil) {
         try? FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         url = directory.appendingPathComponent("config.json")
+        self.seal = seal
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let data = try? Data(contentsOf: url), let c = try? decoder.decode(Config.self, from: data) {
             config = c
+            if let seal, !c.devices.isEmpty, seal.read() != ConfigStore.digest(data) {
+                unverified = c.devices
+                config.devices = []
+            }
         } else {
             config = Config(macId: UUID().uuidString, port: ConfigStore.defaultPort, devices: [])
-            save()
+            unsaved = !persist(config)
         }
     }
 
-    func update(_ change: (inout Config) -> Void) {
+    static func digest(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
+
+    /// For removals and settings: takes effect at once. False if it could not be saved, in which
+    /// case a restart would bring the old state back.
+    @discardableResult
+    func update(_ change: (inout Config) -> Void) -> Bool {
         change(&config)
-        save()
+        unsaved = !persist(config)
+        return !unsaved
     }
 
-    private func save() {
+    /// For additions: nothing changes unless it is safely on disk.
+    func commit(_ change: (inout Config) -> Void) -> Bool {
+        var next = config
+        change(&next)
+        guard persist(next) else { return false }
+        config = next
+        unsaved = false
+        return true
+    }
+
+    /// Tries again to save a change that failed earlier.
+    @discardableResult
+    func retrySave() -> Bool {
+        unsaved = !persist(config)
+        return !unsaved
+    }
+
+    /// The owner's decision about phones the seal didn't vouch for. Dropping them always works in
+    /// memory; keeping them needs a successful save.
+    func resolveUnverified(keep: Bool) -> Bool {
+        let pending = unverified
+        unverified = []
+        guard keep else { return update { _ in } }
+        return commit { $0.devices = pending }
+    }
+
+    private func persist(_ config: Config) -> Bool {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(config) else { return }
-        try? data.write(to: url, options: .atomic)
+        guard let data = try? encoder.encode(config) else { return false }
+        do { try writer(data, url) } catch { return false }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        // Read back: "saved" must mean the bytes on disk are the ones just written.
+        guard (try? Data(contentsOf: url)) == data else { return false }
+        if let seal, !seal.write(ConfigStore.digest(data)) { return false }
+        return true
     }
 }
 
@@ -145,6 +202,42 @@ enum Crypto {
     }
 }
 
+/// The order in which the login password is typed, kept apart from the keyboard so it can be tested.
+enum PasswordTyping {
+    static let chunkLength = 16
+
+    /// Splits the password into pieces for one keyboard event each, never through the middle of a character.
+    static func chunks(_ password: String) -> [[UInt16]] {
+        let units = Array(password.utf16)
+        var out: [[UInt16]] = []
+        var index = 0
+        while index < units.count {
+            var end = min(index + chunkLength, units.count)
+            // Don't split a surrogate pair across two events.
+            if end < units.count, UTF16.isLeadSurrogate(units[end - 1]) { end -= 1 }
+            out.append(Array(units[index..<end]))
+            index = end
+        }
+        return out
+    }
+
+    /// Types piece by piece, then Return. `stillSafe` is asked before every piece and again before
+    /// Return; the moment it says no (the screen is no longer the lock screen) nothing more is sent.
+    /// Returns false if it stopped early.
+    static func run(_ password: String, stillSafe: () -> Bool, send: ([UInt16]) -> Void,
+                    sendReturn: () -> Void, pause: (_ microseconds: UInt32) -> Void) -> Bool {
+        for chunk in chunks(password) {
+            guard stillSafe() else { return false }
+            send(chunk)
+            pause(15_000)
+        }
+        pause(60_000)
+        guard stillSafe() else { return false }
+        sendReturn()
+        return true
+    }
+}
+
 /// Everything the engine needs from the surrounding app. All calls happen on the main queue.
 protocol EngineHost: AnyObject {
     var isLocked: Bool { get }
@@ -155,8 +248,11 @@ protocol EngineHost: AnyObject {
     var readinessIssue: String? { get }
     /// Wallpaper, account picture and names as JSON, plus a short hash that changes when they do.
     var profile: (hash: String, payload: Data)? { get }
-    func performUnlock(completion: @escaping (_ ok: Bool, _ result: String) -> Void)
-    func performLock() -> Bool
+    /// `stillWanted` is asked again right before and during typing; once it says no (a later lock
+    /// request, the phone was removed, the password was forgotten) nothing more may be typed.
+    func performUnlock(stillWanted: @escaping () -> Bool, completion: @escaping (_ ok: Bool, _ result: String) -> Void)
+    /// Reports true only once the screen is seen to be locked.
+    func performLock(completion: @escaping (_ locked: Bool) -> Void)
     /// Brings a Mac that a network wake signal has only half-woken fully awake, displays included.
     func performWake()
     func confirmPairing(name: String, fingerprint: String, completion: @escaping (Bool) -> Void)
@@ -167,9 +263,12 @@ protocol EngineHost: AnyObject {
 final class Engine {
     typealias Reply = ([String: Any]) -> Void
 
-    static let nonceLifetime: TimeInterval = 120
+    /// Long enough to touch the sensor, short enough that a held-back request soon goes stale.
+    static let nonceLifetime: TimeInterval = 30
     static let pairingLifetime: TimeInterval = 180
     static let maxDevices = 5
+    /// One phone can't use up the whole challenge table.
+    static let maxNoncesPerDevice = 8
 
     private struct PairingSession {
         var code: String
@@ -182,9 +281,15 @@ final class Engine {
     let macName: String
     weak var host: EngineHost?
 
-    private var nonces: [String: (device: String, expires: Date)] = [:]
+    private var nonces: [String: (device: String, expires: TimeInterval)] = [:]
+    /// Seconds on a clock that can't be set back and keeps counting while the Mac sleeps.
+    /// The wall clock, used for the pairing time limit; replaced in tests.
+    var now: () -> Date = { Date() }
+    var uptime: () -> TimeInterval = { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000 }
     private var pairing: PairingSession?
     private var unlocking = false
+    /// Goes up whenever a pending unlock must not go ahead any more.
+    private var unlockEpoch = 0
     /// When each paired phone was last in contact (since launch), for the menu and the log.
     private(set) var lastSeen: [String: Date] = [:]
     private var currentPeer = ""
@@ -197,28 +302,43 @@ final class Engine {
 
     // MARK: Pairing window control
 
-    var isPairing: Bool { (pairing?.expires ?? .distantPast) > Date() }
+    var isPairing: Bool { (pairing?.expires ?? .distantPast) > now() }
 
     func beginPairing() -> String {
         var rng = SystemRandomNumberGenerator()
         let code = String(format: "%06d", Int.random(in: 0..<1_000_000, using: &rng))
-        pairing = PairingSession(code: code, expires: Date().addingTimeInterval(Engine.pairingLifetime))
+        pairing = PairingSession(code: code, expires: now().addingTimeInterval(Engine.pairingLifetime))
         return code
     }
 
     func cancelPairing() { pairing = nil }
 
-    func removeDevice(id: String) {
-        store.update { $0.devices.removeAll { $0.id == id } }
+    /// Takes effect at once. Returns false if the removal could not be saved: the phone stays
+    /// blocked while ZapKey runs, but a restart would bring it back.
+    @discardableResult
+    func removeDevice(id: String) -> Bool {
+        let saved = store.update { $0.devices.removeAll { $0.id == id } }
         lastSeen[id] = nil
         nonces = nonces.filter { $0.value.device != id }
+        return saved
     }
+
+    /// Stops an unlock that was accepted but has not finished typing. Called when a lock request
+    /// arrives, when another user takes over the screen and when the saved password is forgotten.
+    func cancelPendingUnlock() { unlockEpoch += 1 }
+
+    /// Cancels every outstanding challenge. Called whenever the screen locks, so a request signed
+    /// before the lock can't be used after it.
+    func clearChallenges() { nonces.removeAll() }
 
     // MARK: Requests
 
     /// `peer` is the address the request came from; it is only used in the log.
     func handle(_ req: [String: Any], from peer: String = "", reply: @escaping Reply) {
         currentPeer = peer
+        // A change that isn't safely saved (a removed phone that a restart would bring back) stops
+        // everything until it is.
+        if store.unsaved, !store.retrySave() { reply(fail("unavailable")); return }
         switch req["op"] as? String {
         case "hello": hello(req, reply)
         case "act": act(req, reply)
@@ -247,13 +367,17 @@ final class Engine {
 
     private func hello(_ req: [String: Any], _ reply: Reply) {
         guard let host, let dev = device(req) else { reply(fail("not_paired")); return }
-        let now = Date()
+        let now = uptime()
         nonces = nonces.filter { $0.value.expires > now }
+        let mine = nonces.filter { $0.value.device == dev.id }
+        if mine.count >= Engine.maxNoncesPerDevice, let oldest = mine.min(by: { $0.value.expires < $1.value.expires }) {
+            nonces.removeValue(forKey: oldest.key)
+        }
         if nonces.count >= 64, let oldest = nonces.min(by: { $0.value.expires < $1.value.expires }) {
             nonces.removeValue(forKey: oldest.key)
         }
         let nonce = Crypto.randomBase64(32)
-        nonces[nonce] = (dev.id, now.addingTimeInterval(Engine.nonceLifetime))
+        nonces[nonce] = (dev.id, now + Engine.nonceLifetime)
         var out: [String: Any] = [
             "ok": true, "locked": host.isLocked, "nonce": nonce,
             "macId": store.config.macId, "macName": macName,
@@ -275,7 +399,7 @@ final class Engine {
         guard let host, let dev = device(req) else { reply(fail("not_paired")); return }
         guard let nonce = req["nonce"] as? String, let ephKey = req["ephKey"] as? String,
               let sig = req["sig"] as? String else { reply(fail("bad_request")); return }
-        guard let entry = nonces.removeValue(forKey: nonce), entry.device == dev.id, entry.expires > Date() else {
+        guard let entry = nonces.removeValue(forKey: nonce), entry.device == dev.id, entry.expires > uptime() else {
             reply(fail("expired")); return
         }
         let message = Crypto.profileMessage(macId: store.config.macId, nonce: nonce, ephKey: ephKey)
@@ -296,7 +420,7 @@ final class Engine {
             reply(fail("bad_request")); return
         }
         // Single use: the nonce is consumed whether or not the signature turns out to be valid.
-        guard let entry = nonces.removeValue(forKey: nonce), entry.device == dev.id, entry.expires > Date() else {
+        guard let entry = nonces.removeValue(forKey: nonce), entry.device == dev.id, entry.expires > uptime() else {
             reply(fail("expired")); return
         }
         let message = Crypto.actMessage(action: action, macId: store.config.macId, nonce: nonce)
@@ -305,6 +429,8 @@ final class Engine {
             host.log("Rejected \(action) from \(dev.name): bad signature")
             reply(fail("bad_signature")); return
         }
+        // One approval, one action: any other challenge this phone still holds is cancelled.
+        nonces = nonces.filter { $0.value.device != dev.id }
 
         if action == "wake" {
             host.performWake()
@@ -314,9 +440,15 @@ final class Engine {
         }
 
         if action == "lock" {
-            let ok = host.performLock()
-            host.log("Lock requested by \(dev.name): \(ok ? "ok" : "failed")")
-            reply(ok ? ["ok": true, "result": "locked", "locked": true] : fail("lock_failed"))
+            // The later decision wins: an unlock that is still waiting to type is called off.
+            cancelPendingUnlock()
+            clearChallenges()
+            host.performLock { [weak self] locked in
+                self?.clearChallenges()
+                host.log("Lock requested by \(dev.name): \(locked ? "ok" : "failed, the screen did not lock")")
+                reply(locked ? ["ok": true, "result": "locked", "locked": true]
+                             : ["ok": false, "error": "lock_failed", "locked": host.isLocked])
+            }
             return
         }
 
@@ -326,7 +458,15 @@ final class Engine {
         if let issue = host.readinessIssue { reply(fail(issue)); return }
         guard !unlocking else { reply(fail("busy")); return }
         unlocking = true
-        host.performUnlock { [weak self] ok, result in
+        unlockEpoch += 1
+        let epoch = unlockEpoch
+        let deviceId = dev.id
+        let stillWanted: () -> Bool = { [weak self, weak host] in
+            guard let self, let host else { return false }
+            return self.unlockEpoch == epoch && host.readinessIssue == nil
+                && self.store.config.devices.contains { $0.id == deviceId }
+        }
+        host.performUnlock(stillWanted: stillWanted) { [weak self] ok, result in
             self?.unlocking = false
             host.log("Unlock requested by \(dev.name): \(result)")
             if ok {
@@ -338,7 +478,7 @@ final class Engine {
     }
 
     private func pair(_ req: [String: Any], _ reply: @escaping Reply) {
-        guard let host, var session = pairing, session.expires > Date() else { reply(fail("not_pairing")); return }
+        guard let host, var session = pairing, session.expires > now() else { reply(fail("not_pairing")); return }
         guard !session.confirming else { reply(fail("busy")); return }
         guard let rawName = req["name"] as? String,
               let authKey = req["authKey"] as? String, let deviceKey = req["deviceKey"] as? String,
@@ -349,6 +489,7 @@ final class Engine {
         }
         let message = Crypto.pairMessage(authKey: authKey, deviceKey: deviceKey)
         guard Crypto.hmacValid(code: session.code, message: message, macB64: proof) else {
+            host.log("Pairing attempt with a wrong code" + (currentPeer.isEmpty ? "" : " from \(currentPeer)"))
             session.attemptsLeft -= 1
             if session.attemptsLeft <= 0 {
                 pairing = nil
@@ -359,7 +500,15 @@ final class Engine {
             reply(fail("bad_code")); return
         }
 
-        let cleaned = String(rawName.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+        // No silent replacement of an older phone: the owner removes one first.
+        guard store.config.devices.count < Engine.maxDevices else {
+            pairing = nil
+            host.pairingEnded(device: nil, reason: "\(Engine.maxDevices) phones are already paired. Remove one under Paired Phones, then pair again.")
+            reply(fail("too_many")); return
+        }
+
+        let unwanted = CharacterSet.controlCharacters.union(.newlines)
+        let cleaned = String(rawName.unicodeScalars.filter { !unwanted.contains($0) })
             .trimmingCharacters(in: .whitespaces)
         let name = cleaned.isEmpty ? "Android phone" : String(cleaned.prefix(40))
         let code = session.code
@@ -367,18 +516,31 @@ final class Engine {
         pairing = session
 
         host.confirmPairing(name: name, fingerprint: Crypto.fingerprint(id)) { [weak self] allowed in
-            guard let self, self.pairing?.code == code else { reply(self?.fail("not_pairing") ?? [:]); return }
+            // Still the same pairing attempt, and still inside its time limit when the answer came.
+            guard let self, let current = self.pairing, current.code == code else {
+                reply(["ok": false, "error": "not_pairing"]); return
+            }
             self.pairing = nil
+            guard current.expires > self.now() else {
+                reply(self.fail("not_pairing"))
+                host.pairingEnded(device: nil, reason: "The code expired before the request was allowed. Start pairing again.")
+                return
+            }
             guard allowed else {
                 reply(self.fail("denied"))
                 host.pairingEnded(device: nil, reason: "Pairing was declined.")
                 return
             }
             let device = PairedDevice(id: id, name: name, authKey: authKey, deviceKey: deviceKey, addedAt: Date())
-            self.store.update { cfg in
+            let saved = self.store.commit { cfg in
                 cfg.devices.removeAll { $0.id == id }
                 cfg.devices.append(device)
-                if cfg.devices.count > Engine.maxDevices { cfg.devices.removeFirst(cfg.devices.count - Engine.maxDevices) }
+            }
+            guard saved else {
+                host.log("Pairing with \(name) could not be saved")
+                reply(self.fail("unavailable"))
+                host.pairingEnded(device: nil, reason: "Couldn't save the pairing on this Mac. Nothing was changed.")
+                return
             }
             let macId = self.store.config.macId
             host.log("Paired with \(name) (\(Crypto.fingerprint(id)))")

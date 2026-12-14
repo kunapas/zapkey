@@ -5,6 +5,7 @@ import Collaboration
 import CryptoKit
 import IOKit.ps
 import IOKit.pwr_mgt
+import LocalAuthentication
 import OpenDirectory
 import Security
 
@@ -17,6 +18,18 @@ enum LockControl {
         if let flag = info["CGSSessionScreenIsLocked"] as? Int { return flag != 0 }
         return false
     }
+
+    /// True only while this login session is the one on the screens and keyboard. After fast user
+    /// switching it is not, and keystrokes would land in someone else's session.
+    static var onConsole: Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let flag = info[kCGSessionOnConsoleKey as String] as? Bool { return flag }
+        if let flag = info[kCGSessionOnConsoleKey as String] as? Int { return flag != 0 }
+        return false
+    }
+
+    /// The only state in which the password may be typed.
+    static var safeToType: Bool { isLocked && onConsole }
 
     static var displayAsleep: Bool { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
 
@@ -46,27 +59,38 @@ enum LockControl {
         return unsafeBitCast(symbol, to: (@convention(c) () -> Int32).self)
     }
 
-    /// Locks the screen straight away (same as Apple menu > Lock Screen).
-    static func lock() -> Bool {
-        if isLocked { return true }
+    /// Asks macOS to lock the screen (same as Apple menu > Lock Screen), then waits until the
+    /// screen is seen to be locked. Asking is not the same as it having happened, so "locked" is
+    /// reported only on that evidence; otherwise the answer is false.
+    static func lock(completion: @escaping (_ locked: Bool) -> Void) {
+        if isLocked { completion(true); return }
         if let fn = lockFunction() {
             _ = fn()
-            return true
+        } else if accessibilityGranted {
+            // Fallback: the Control-Command-Q shortcut. Needs Accessibility access.
+            let source = CGEventSource(stateID: .hidSystemState)
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: source, virtualKey: 12, keyDown: down) // Q
+                event?.flags = [.maskCommand, .maskControl]
+                event?.post(tap: .cghidEventTap)
+            }
+        } else {
+            completion(false); return
         }
-        // Fallback: the Control-Command-Q shortcut. Needs Accessibility access.
-        guard accessibilityGranted else { return false }
-        let source = CGEventSource(stateID: .hidSystemState)
-        for down in [true, false] {
-            let event = CGEvent(keyboardEventSource: source, virtualKey: 12, keyDown: down) // Q
-            event?.flags = [.maskCommand, .maskControl]
-            event?.post(tap: .cghidEventTap)
+        let deadline = Date().addingTimeInterval(4)
+        func poll() {
+            if isLocked { completion(true); return }
+            if Date() > deadline { completion(false); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { poll() }
         }
-        return true
+        poll()
     }
 
     static func wakeDisplay() {
         var assertion: IOPMAssertionID = 0
-        IOPMAssertionDeclareUserActivity("ZapKey unlock" as CFString, kIOPMUserActiveLocal, &assertion)
+        if IOPMAssertionDeclareUserActivity("ZapKey unlock" as CFString, kIOPMUserActiveLocal, &assertion) == kIOReturnSuccess {
+            IOPMAssertionRelease(assertion)
+        }
     }
 
     /// A one-pixel pointer move: enough to dismiss a screen saver, harmless everywhere.
@@ -77,43 +101,42 @@ enum LockControl {
             .post(tap: .cghidEventTap)
     }
 
-    /// Types the password into the lock screen's password field and presses Return.
-    private static func typePassword(_ password: String) {
+    /// Types the password into the lock screen's password field and presses Return. The lock
+    /// screen is re-checked before every piece and before Return: if the screen unlocks some other
+    /// way meanwhile (Touch ID, Apple Watch, the keyboard), typing stops at once so the rest of the
+    /// password can't land in an app. Returns false if it stopped early.
+    @discardableResult
+    private static func typePassword(_ password: String, stillWanted: () -> Bool) -> Bool {
         let source = CGEventSource(stateID: .hidSystemState)
-        let units = Array(password.utf16)
-        var index = 0
-        while index < units.count {
-            var end = min(index + 16, units.count)
-            // Don't split a surrogate pair across two events.
-            if end < units.count, UTF16.isLeadSurrogate(units[end - 1]) { end -= 1 }
-            let chunk = Array(units[index..<end])
+        func key(_ virtualKey: CGKeyCode, _ text: [UInt16]?) {
             for down in [true, false] {
-                guard let event = CGEvent(keyboardEventSource: source, virtualKey: 49, keyDown: down) else { continue }
+                guard let event = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: down) else { continue }
                 event.flags = []
-                if down { event.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk) }
+                if down, let text { event.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text) }
                 event.post(tap: .cghidEventTap)
             }
-            usleep(15_000)
-            index = end
         }
-        usleep(60_000)
-        for down in [true, false] {
-            let event = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: down) // Return
-            event?.flags = []
-            event?.post(tap: .cghidEventTap)
-        }
+        return PasswordTyping.run(password, stillSafe: { safeToType && stillWanted() },
+                                  send: { key(49, $0) }, sendReturn: { key(36, nil) }, pause: { usleep($0) })
     }
 
     /// Wakes the display if needed, types the password at the lock screen, then reports whether the
-    /// screen actually unlocked. The lock state is re-checked immediately before any typing.
-    static func unlock(password: String, completion: @escaping (_ ok: Bool, _ result: String) -> Void) {
+    /// screen actually unlocked. The lock state is re-checked immediately before and during typing.
+    static func unlock(password: String, stillWanted: @escaping () -> Bool,
+                       completion: @escaping (_ ok: Bool, _ result: String) -> Void) {
         guard isLocked else { completion(true, "already_unlocked"); return }
+        guard onConsole else { completion(false, "other_user"); return }
         let needsWake = displayAsleep || screenSaverRunning
         wakeDisplay()
         if needsWake { nudgePointer() }
         DispatchQueue.main.asyncAfter(deadline: .now() + (needsWake ? 1.5 : 0.3)) {
+            // Everything is decided again here, at the last moment before anything is typed.
+            guard stillWanted() else { completion(false, "cancelled"); return }
             guard isLocked else { completion(true, "unlocked"); return }
-            typePassword(password)
+            guard onConsole else { completion(false, "other_user"); return }
+            if !typePassword(password, stillWanted: stillWanted), !stillWanted() {
+                completion(false, "cancelled"); return
+            }
             let deadline = Date().addingTimeInterval(6)
             func poll() {
                 if !isLocked { completion(true, "unlocked"); return }
@@ -121,6 +144,18 @@ enum LockControl {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { poll() }
             }
             poll()
+        }
+    }
+}
+
+/// Proof that the person at the Mac is its owner, from macOS itself (Touch ID or the login password).
+enum Owner {
+    static func confirm(reason: String, completion: @escaping (Bool) -> Void) {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else { completion(false); return }
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+            DispatchQueue.main.async { completion(ok) }
         }
     }
 }
@@ -140,32 +175,55 @@ enum Account {
 }
 
 enum Keychain {
-    private static let base: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "com.zapkey.mac",
-        kSecAttrAccount as String: "mac-login-password",
-    ]
+    private static func item(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.zapkey.mac",
+         kSecAttrAccount as String: account]
+    }
+    private static let passwordItem = item("mac-login-password")
 
-    static func setPassword(_ password: String) -> Bool {
-        SecItemDelete(base as CFDictionary)
-        var item = base
-        item[kSecValueData as String] = Data(password.utf8)
-        item[kSecAttrLabel as String] = "ZapKey (Mac login password)"
-        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    static func set(_ data: Data, account: String, label: String) -> Bool {
+        // Change the existing item in place; delete-then-add could lose it if the add failed.
+        let status = SecItemUpdate(item(account) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
+        var new = item(account)
+        new[kSecValueData as String] = data
+        new[kSecAttrLabel as String] = label
+        return SecItemAdd(new as CFDictionary, nil) == errSecSuccess
     }
 
-    static func password() -> String? {
-        var query = base
+    static func get(account: String) -> Data? {
+        var query = item(account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else {
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
     }
 
-    static func clear() { SecItemDelete(base as CFDictionary) }
+    static func setPassword(_ password: String) -> Bool {
+        set(Data(password.utf8), account: "mac-login-password", label: "ZapKey (Mac login password)")
+    }
+
+    static func password() -> String? {
+        get(account: "mac-login-password").flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    /// Deletes the saved password. True only when the Keychain confirms it is gone.
+    static func clear() -> Bool {
+        let status = SecItemDelete(passwordItem as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { return false }
+        return get(account: "mac-login-password") == nil
+    }
+}
+
+/// The fingerprint of the paired-phone list, kept in the Keychain next to the password.
+struct KeychainSeal: TrustSeal {
+    func read() -> Data? { Keychain.get(account: "paired-phones-seal") }
+    func write(_ digest: Data) -> Bool {
+        Keychain.set(digest, account: "paired-phones-seal", label: "ZapKey (paired phones check)")
+    }
 }
 
 enum NetworkInfo {
@@ -341,6 +399,8 @@ final class ProfileCache {
     private var signature = ""
     private var builtAt = Date.distantPast
     private var building = false
+    /// Whether the wallpaper, account picture, name and hardware details go to paired phones.
+    var sharePersonal = false
 
     init(macName: String) { self.macName = macName }
 
@@ -351,7 +411,8 @@ final class ProfileCache {
         let url = screen.flatMap { NSWorkspace.shared.desktopImageURL(for: $0) }
         let modified = url.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date }
         let wake = NetworkInfo.hardwareAddresses()
-        let newSignature = "\(url?.path ?? "-")|\(modified?.timeIntervalSince1970 ?? 0)|\(wake.joined(separator: ","))"
+        let personal = sharePersonal
+        let newSignature = "\(personal)|\(url?.path ?? "-")|\(modified?.timeIntervalSince1970 ?? 0)|\(wake.joined(separator: ","))"
         // The account picture has no change signal, so also rebuild every 15 minutes.
         guard newSignature != signature || Date().timeIntervalSince(builtAt) > 900 else { return }
         building = true
@@ -359,16 +420,19 @@ final class ProfileCache {
         let userName = NSFullUserName()
         let macName = self.macName
         DispatchQueue.global(qos: .utility).async {
-            var fields: [String: Any] = [
-                "userName": userName, "macName": macName,
-                "serial": MacInfo.maskedSerial, "chip": MacInfo.chip, "memory": MacInfo.memory,
-                "wake": wake,
-            ]
-            if let url, let image = NSImage(contentsOf: url),
+            // Always sent: what the phone needs to name and wake this Mac. The rest is the owner's choice.
+            var fields: [String: Any] = ["macName": macName, "wake": wake]
+            if personal {
+                fields["userName"] = userName
+                fields["serial"] = MacInfo.maskedSerial
+                fields["chip"] = MacInfo.chip
+                fields["memory"] = MacInfo.memory
+            }
+            if personal, let url, let image = NSImage(contentsOf: url),
                let data = ProfileCache.squareJPEG(image, side: 1600, quality: 0.75) {
                 fields["wallpaper"] = data.base64EncodedString()
             }
-            if let avatar, let data = ProfileCache.squareJPEG(avatar, side: 320, quality: 0.85) {
+            if personal, let avatar, let data = ProfileCache.squareJPEG(avatar, side: 320, quality: 0.85) {
                 fields["avatar"] = data.base64EncodedString()
             }
             let payload = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])

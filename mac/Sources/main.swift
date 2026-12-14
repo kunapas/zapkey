@@ -95,6 +95,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
         get { UserDefaults.standard.object(forKey: "stayAwakeOnPower") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "stayAwakeOnPower") }
     }
+    /// Whether paired phones are sent the wallpaper, account picture, name and hardware details.
+    /// Off unless the owner chose it (or was already using it before this became a choice).
+    private var sharePersonal: Bool {
+        get { UserDefaults.standard.bool(forKey: "sharePersonalDetails") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "sharePersonalDetails")
+            profileCache.sharePersonal = newValue
+            profileCache.refreshIfNeeded()
+        }
+    }
+    private static let maxLogBytes = 1_000_000
     private let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/ZapKey.log")
 
@@ -110,8 +121,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
             directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("ZapKey", isDirectory: true)
         }
-        store = ConfigStore(directory: directory)
+        store = ConfigStore(directory: directory, seal: testDirectory == nil ? KeychainSeal() : nil)
         engine = Engine(store: store, macName: macName, host: self)
+        // Phones paired before sharing became a choice keep what they already show.
+        if UserDefaults.standard.object(forKey: "sharePersonalDetails") == nil {
+            UserDefaults.standard.set(!(store.config.devices.isEmpty && store.unverified.isEmpty), forKey: "sharePersonalDetails")
+        }
+        profileCache.sharePersonal = sharePersonal
         // Read once at launch: the Keychain can't show a permission prompt behind the lock screen.
         cachedPassword = testDirectory == nil ? Keychain.password() : nil
 
@@ -139,9 +155,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
             self?.sleeping = false
             self?.log("Mac woke")
         }
+        // A request approved before the screen locked, or before another user took over the
+        // screen, must not work afterwards.
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.engine.clearChallenges()
+        }
+        workspace.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.engine.clearChallenges()
+            self?.engine.cancelPendingUnlock()
+        }
 
-        if store.config.devices.isEmpty && cachedPassword == nil {
+        if !store.unverified.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.reviewUnverifiedPhones() }
+        } else if store.config.devices.isEmpty && cachedPassword == nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.runSetup() }
+        }
+    }
+
+    /// The saved list of phones doesn't match ZapKey's own record of it (or predates that record).
+    /// Nothing on it works until the owner has looked at it and proved who they are.
+    private func reviewUnverifiedPhones() {
+        let phones = store.unverified
+        guard !phones.isEmpty else { return }
+        log("Paired phones need confirming: the saved list is not the one ZapKey last wrote")
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Confirm your paired phones"
+        alert.informativeText = """
+            ZapKey now keeps a protected record of which phones may unlock this Mac. The saved list \
+            doesn't match that record: either this is the first run of this version, or the list was \
+            changed outside ZapKey.
+
+            \(phones.map { "•  \($0.name)   \(Crypto.fingerprint($0.id))" }.joined(separator: "\n"))
+
+            Keep them only if you recognise every phone. Until you decide, none of them can do anything.
+            """
+        alert.addButton(withTitle: "Remove All")
+        alert.addButton(withTitle: "Keep These Phones…")
+        guard alert.runModal() == .alertSecondButtonReturn else {
+            _ = store.resolveUnverified(keep: false)
+            log("Unconfirmed paired phones were removed")
+            updateAwakeKeeper()
+            return
+        }
+        Owner.confirm(reason: "keep \(phones.count == 1 ? "this phone" : "these phones") paired, able to unlock this Mac") { [weak self] ok in
+            guard let self else { return }
+            if ok, self.store.resolveUnverified(keep: true) {
+                self.log("Paired phones confirmed by the owner: \(phones.map(\.name).joined(separator: ", "))")
+            } else {
+                _ = self.store.resolveUnverified(keep: false)
+                self.log("Paired phones were not confirmed and have been removed")
+                self.notify("Phones removed", "The phones were not confirmed, so they have been removed. Pair again from the ZapKey menu.")
+            }
+            self.updateAwakeKeeper()
         }
     }
 
@@ -206,6 +274,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
         menu.addItem(.separator())
 
         _ = action(cachedPassword == nil ? "Save Mac Password…" : "Change Saved Mac Password…", #selector(setPassword))
+        if cachedPassword != nil {
+            _ = action("Forget Saved Mac Password…", #selector(forgetPassword))
+        }
         if !LockControl.accessibilityGranted {
             _ = action("Grant Accessibility Access…", #selector(grantAccessibility))
         }
@@ -239,6 +310,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
                    state: SMAppService.mainApp.status == .enabled ? .on : .off)
         _ = action("Stay Awake on Power (so your phone can reach this Mac)", #selector(toggleStayAwake),
                    state: stayAwake ? .on : .off)
+        _ = action("Show My Wallpaper, Picture and Mac Details on Paired Phones", #selector(toggleSharePersonal),
+                   state: sharePersonal ? .on : .off)
         menu.addItem(.separator())
         _ = action("Quit ZapKey", #selector(quit))
     }
@@ -318,9 +391,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
 
     @objc private func removeDevice(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
-        engine.removeDevice(id: id)
-        log("Removed paired phone \(id)")
+        let name = store.config.devices.first { $0.id == id }?.name ?? "phone"
+        if engine.removeDevice(id: id) {
+            log("Removed paired phone \(name)")
+        } else {
+            log("Removed paired phone \(name), but the change could NOT be saved")
+            notify("The removal couldn't be saved",
+                   "\(name) is blocked for now, and ZapKey will refuse all phones until the change is saved. If you quit ZapKey before then, the phone would be trusted again. Check that your disk isn't full, then choose any item in the ZapKey menu to retry.")
+        }
         updateAwakeKeeper()
+        if store.config.devices.isEmpty, cachedPassword != nil { offerToForgetPassword() }
+    }
+
+    /// With no phone left there is nothing to use the saved password for.
+    private func offerToForgetPassword() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Forget the saved Mac password too?"
+        alert.informativeText = "No phone is paired any more, so ZapKey has no use for your login password. You can save it again when you pair a phone."
+        alert.addButton(withTitle: "Forget Password")
+        alert.addButton(withTitle: "Keep It")
+        if alert.runModal() == .alertFirstButtonReturn { erasePassword() }
+    }
+
+    @objc private func forgetPassword() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Forget the saved Mac password?"
+        alert.informativeText = "Phones will still be able to lock and wake this Mac, but not unlock it, until you save the password again."
+        alert.addButton(withTitle: "Forget Password")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { erasePassword() }
+    }
+
+    private func erasePassword() {
+        // Stop using it first, whatever the Keychain then says.
+        cachedPassword = nil
+        engine.cancelPendingUnlock()
+        engine.clearChallenges()
+        if Keychain.clear() {
+            log("Saved Mac password forgotten")
+        } else {
+            log("Saved Mac password dropped from memory, but the Keychain item could not be deleted")
+            notify("Couldn't delete the Keychain item",
+                   "ZapKey has stopped using the password, but it is still in your Keychain. Open Keychain Access, search for “ZapKey”, and delete “ZapKey (Mac login password)”.")
+        }
     }
 
     @objc private func toggleStayAwake() {
@@ -328,7 +443,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
         updateAwakeKeeper()
     }
 
-    @objc private func lockNow() { _ = LockControl.lock() }
+    @objc private func toggleSharePersonal() {
+        sharePersonal.toggle()
+        log(sharePersonal ? "Sharing wallpaper, picture and details with paired phones: on" : "Sharing wallpaper, picture and details with paired phones: off")
+    }
+
+    @objc private func lockNow() {
+        LockControl.lock { [weak self] locked in
+            if !locked { self?.notify("The screen didn't lock", "macOS didn't lock the screen. Use Apple menu > Lock Screen instead.") }
+        }
+    }
 
     @objc private func toggleLoginItem() {
         do {
@@ -373,14 +497,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
         return profileCache.current
     }
 
-    func performUnlock(completion: @escaping (Bool, String) -> Void) {
+    func performUnlock(stillWanted: @escaping () -> Bool, completion: @escaping (Bool, String) -> Void) {
         guard let password = cachedPassword else { completion(false, "no_password"); return }
         // Never type a password that no longer matches the account.
         guard Account.verify(password: password) else { completion(false, "password_changed"); return }
-        LockControl.unlock(password: password, completion: completion)
+        LockControl.unlock(password: password, stillWanted: stillWanted, completion: completion)
     }
 
-    func performLock() -> Bool { LockControl.lock() }
+    func performLock(completion: @escaping (Bool) -> Void) { LockControl.lock(completion: completion) }
 
     func performWake() { LockControl.wakeDisplay() }
 
@@ -388,10 +512,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Pair with “\(name)”?"
-        alert.informativeText = "Check that your phone shows this same fingerprint:\n\n\(fingerprint)\n\nOnly allow if it matches. This phone will then be able to unlock this Mac."
+        alert.informativeText = """
+            Check that your phone shows this same fingerprint:
+
+            \(fingerprint)
+
+            Only allow if it matches. This phone will then be able to unlock, lock and wake this Mac, \
+            and will be told the Mac's name and network hardware address. You will be asked to prove \
+            you are this Mac's owner.
+            """
+        let share = NSButton(checkboxWithTitle: "Also show my wallpaper, picture, name and Mac details on paired phones",
+                             target: nil, action: nil)
+        share.state = sharePersonal ? .on : .off
+        alert.accessoryView = share
         alert.addButton(withTitle: "Don't Allow")
-        alert.addButton(withTitle: "Allow")
-        completion(alert.runModal() == .alertSecondButtonReturn)
+        alert.addButton(withTitle: "Allow…")
+        guard alert.runModal() == .alertSecondButtonReturn else { completion(false); return }
+        let wantsSharing = share.state == .on
+        // A click is not enough to hand out the ability to unlock: macOS confirms it is the owner.
+        Owner.confirm(reason: "pair “\(name)” so that it can unlock this Mac") { [weak self] ok in
+            if ok, let self, wantsSharing != self.sharePersonal { self.sharePersonal = wantsSharing }
+            if !ok { self?.log("Pairing with \(name) stopped: the Mac's owner was not confirmed") }
+            completion(ok)
+        }
     }
 
     func pairingEnded(device: PairedDevice?, reason: String) {
@@ -402,14 +545,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Engine
     func log(_ message: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
         guard let data = "\(stamp)  \(message)\n".data(using: .utf8) else { return }
-        if let handle = try? FileHandle(forWritingTo: logURL) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
-        } else {
-            try? data.write(to: logURL)
+        let files = FileManager.default
+        // Keep at most two files of about 1 MB: the current one and the one before it.
+        if let size = (try? files.attributesOfItem(atPath: logURL.path))?[.size] as? Int, size > AppDelegate.maxLogBytes {
+            let old = logURL.appendingPathExtension("1")
+            try? files.removeItem(at: old)
+            try? files.moveItem(at: logURL, to: old)
         }
+        if !files.fileExists(atPath: logURL.path) {
+            files.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        } else if !logModeChecked {
+            try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logURL.path)
+        }
+        logModeChecked = true
+        guard let handle = try? FileHandle(forWritingTo: logURL) else { return }
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: data)
     }
+    private var logModeChecked = false
 }
 
 let app = NSApplication.shared

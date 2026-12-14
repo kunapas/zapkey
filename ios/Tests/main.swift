@@ -31,8 +31,11 @@ final class MockMac: EngineHost {
     var unlocks = 0, locks = 0, wakes = 0
     func performWake() { wakes += 1 }
 
-    func performUnlock(completion: @escaping (Bool, String) -> Void) { unlocks += 1; isLocked = false; completion(true, "unlocked") }
-    func performLock() -> Bool { locks += 1; isLocked = true; return true }
+    func performUnlock(stillWanted: @escaping () -> Bool, completion: @escaping (Bool, String) -> Void) {
+        guard stillWanted() else { completion(false, "cancelled"); return }
+        unlocks += 1; isLocked = false; completion(true, "unlocked")
+    }
+    func performLock(completion: @escaping (Bool) -> Void) { locks += 1; isLocked = true; completion(true) }
     func confirmPairing(name: String, fingerprint: String, completion: @escaping (Bool) -> Void) {
         shownFingerprint = fingerprint
         completion(allowPairing)

@@ -56,8 +56,10 @@ struct MacSession {
     /// Fetches and decrypts the Mac's profile. Nil if the Mac refuses.
     func fetchProfile() async throws -> MacProfile? {
         let hello = try await hello()
+        // Only for the Mac this device was paired with, signed with the identity stored then.
+        let macId = pairing.macId
         guard hello["ok"] as? Bool == true, let nonce = hello["nonce"] as? String,
-              let macId = hello["macId"] as? String else { return nil }
+              hello["macId"] as? String == macId else { return nil }
         let oneTime = P256.KeyAgreement.PrivateKey()
         let oneTimeB64 = oneTime.publicKey.derRepresentation.base64EncodedString()
         let signature = try KeyStore.signDevice(Proto.profileMessage(macId: macId, nonce: nonce, oneTimeKey: oneTimeB64))

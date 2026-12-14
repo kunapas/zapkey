@@ -20,6 +20,8 @@ final class Server {
     /// `port == 0` asks the system for any free port.
     init(port: UInt16, serviceName: String, handler: @escaping Handler) throws {
         let params = NWParameters.tcp
+        // Only devices on the same local network may connect; nothing routed in from elsewhere.
+        params.acceptLocalOnly = true
         params.allowLocalEndpointReuse = true
         let endpointPort: NWEndpoint.Port = port == 0 ? .any : (NWEndpoint.Port(rawValue: port) ?? .any)
         listener = try NWListener(using: params, on: endpointPort)
@@ -71,6 +73,8 @@ final class Server {
             if let newline = buffer.firstIndex(of: 0x0A) {
                 timeout.cancel()
                 let line = Data(buffer[buffer.startIndex..<newline])
+                // The size limit applies to the finished line too, before anything parses it.
+                guard line.count <= Server.maxRequestBytes else { connection.cancel(); return }
                 guard let request = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
                     self.send(connection, ["ok": false, "error": "bad_request"]); return
                 }

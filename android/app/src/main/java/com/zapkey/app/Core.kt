@@ -13,10 +13,10 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import org.json.JSONObject
-import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
-import java.io.InputStreamReader
+import java.io.InputStream
 import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -130,6 +130,18 @@ object Keys {
         return generator.generateKeyPair().public
     }
 
+    /** True while either key is still on the phone. */
+    fun exist(): Boolean {
+        val store = KeyStore.getInstance(STORE).apply { load(null) }
+        return store.containsAlias(AUTH) || store.containsAlias(DEVICE)
+    }
+
+    /** True only when both keys are on the phone: what a working pairing needs. */
+    fun complete(): Boolean {
+        val store = KeyStore.getInstance(STORE).apply { load(null) }
+        return store.containsAlias(AUTH) && store.containsAlias(DEVICE)
+    }
+
     fun delete() {
         val store = KeyStore.getInstance(STORE).apply { load(null) }
         for (alias in listOf(AUTH, DEVICE)) if (store.containsAlias(alias)) store.deleteEntry(alias)
@@ -152,6 +164,49 @@ object Keys {
             update(message.toByteArray(Charsets.UTF_8))
             sign()
         }
+}
+
+/** Checks on what the Mac sends back, made before anything is signed, shown or stored. */
+object Replies {
+    private val HARDWARE_ADDRESS = Regex("^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+
+    /**
+     * The challenge from a "hello" reply, or null unless the reply is complete and names the Mac
+     * this phone was paired with. The phone signs with the Mac identity it stored at pairing,
+     * never with one a reply supplies.
+     */
+    fun challenge(hello: JSONObject, pairedMacId: String): String? {
+        if (pairedMacId.isEmpty() || hello.optString("macId") != pairedMacId) return null
+        val nonce = hello.optString("nonce")
+        if (nonce.length !in 40..64) return null
+        if (!nonce.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/' || it == '=' }) return null
+        return nonce
+    }
+
+    /** At most 8 well-formed hardware addresses; anything else in the list is dropped. */
+    fun wakeAddresses(profile: JSONObject): List<String>? {
+        val list = profile.optJSONArray("wake") ?: return null
+        return (0 until minOf(list.length(), 32)).map { list.optString(it) }
+            .filter { HARDWARE_ADDRESS.matches(it) }.distinct().take(8)
+    }
+
+    /** A short single-line text field, or "" if it is missing. */
+    fun text(profile: JSONObject, name: String, limit: Int): String =
+        profile.optString(name).filter { !it.isISOControl() }.take(limit)
+}
+
+/** When to show the "buy me a coffee" reminder: rarely, and never once the person says they tipped. */
+object TipReminder {
+    /** Not before this many successful unlocks. */
+    const val FIRST_AFTER_UNLOCKS = 10
+    /** Then at most once in this many days. */
+    const val DAYS_BETWEEN = 14
+
+    fun due(tipped: Boolean, unlocks: Int, lastAskedAt: Long, now: Long): Boolean {
+        if (tipped || unlocks < FIRST_AFTER_UNLOCKS) return false
+        if (lastAskedAt == 0L || now < lastAskedAt) return true   // never asked, or the clock was set back
+        return now - lastAskedAt >= DAYS_BETWEEN * 24L * 60 * 60 * 1000
+    }
 }
 
 class Prefs(context: Context) {
@@ -178,16 +233,14 @@ class Prefs(context: Context) {
 
     fun saveProfile(profile: JSONObject) {
         val edit = sp.edit()
-            .putString("profileHash", profile.optString("hash"))
-            .putString("userName", profile.optString("userName"))
-            .putString("serial", profile.optString("serial"))
-            .putString("chip", profile.optString("chip"))
-            .putString("memory", profile.optString("memory"))
-        val macName = profile.optString("macName")
+            .putString("profileHash", Replies.text(profile, "hash", 64))
+            .putString("userName", Replies.text(profile, "userName", 80))
+            .putString("serial", Replies.text(profile, "serial", 40))
+            .putString("chip", Replies.text(profile, "chip", 60))
+            .putString("memory", Replies.text(profile, "memory", 40))
+        val macName = Replies.text(profile, "macName", 80)
         if (macName.isNotEmpty()) edit.putString("macName", macName)
-        profile.optJSONArray("wake")?.let { wake ->
-            edit.putString("wake", (0 until wake.length()).joinToString(",") { wake.optString(it) })
-        }
+        Replies.wakeAddresses(profile)?.let { edit.putString("wake", it.joinToString(",")) }
         edit.apply()
     }
 
@@ -209,9 +262,31 @@ class Prefs(context: Context) {
         sp.edit().putString("host", host).putInt("port", port).apply()
     }
 
+    // The tip reminder. These describe the person, not the pairing, so unpairing keeps them.
+
+    /** The person has said they tipped: the reminder never appears again. */
+    var tipped: Boolean
+        get() = sp.getBoolean("tipped", false)
+        set(value) = sp.edit().putBoolean("tipped", value).apply()
+
+    /** Successful unlocks so far: the reminder waits until the app has proved useful. */
+    var unlockCount: Int
+        get() = sp.getInt("unlockCount", 0)
+        set(value) = sp.edit().putInt("unlockCount", value).apply()
+
+    /** When the reminder was last shown (clock time, milliseconds); 0 if never. */
+    var tipAskedAt: Long
+        get() = sp.getLong("tipAskedAt", 0L)
+        set(value) = sp.edit().putLong("tipAskedAt", value).apply()
+
     fun clearPairing() {
         val auto = autoPrompt
-        sp.edit().clear().putBoolean("autoPrompt", auto).apply()
+        val hasTipped = tipped
+        val unlocks = unlockCount
+        val asked = tipAskedAt
+        // commit(), not apply(): unpairing must be on disk before the screen says it is done.
+        sp.edit().clear().putBoolean("autoPrompt", auto).putBoolean("tipped", hasTipped)
+            .putInt("unlockCount", unlocks).putLong("tipAskedAt", asked).commit()
     }
 
     companion object {
@@ -331,7 +406,19 @@ object Waker {
      * Sends the signal over Wi-Fi: straight to the Mac's last known address (which also works when
      * the router puts the Mac on another segment) and as a broadcast. Returns how many were sent.
      */
+    /**
+     * The wake signal carries the Mac's hardware address in the clear and is a broadcast, so it is
+     * sent only on Wi-Fi, and only on the network where this phone last reached the Mac.
+     */
+    fun allowed(context: Context, prefs: Prefs): Boolean {
+        if (LocalNet.find(context) == null) return false
+        val known = prefs.goodSegment
+        return known.isEmpty() || LocalNet.segment(context) == known
+    }
+
     fun send(context: Context, prefs: Prefs): Int {
+        if (!allowed(context, prefs)) return 0
+        val network = LocalNet.find(context) ?: return 0
         val packets = prefs.wakeAddresses.mapNotNull { packet(it) }
         if (packets.isEmpty()) return 0
         val targets = LinkedHashSet<InetAddress>()
@@ -340,7 +427,8 @@ object Waker {
         targets.add(InetAddress.getByAddress(byteArrayOf(-1, -1, -1, -1)))
         var sent = 0
         DatagramSocket().use { socket ->
-            try { LocalNet.find(context)?.bindSocket(socket) } catch (e: Exception) { /* use the default route */ }
+            // No falling back to mobile data or a VPN if Wi-Fi can't be used.
+            try { network.bindSocket(socket) } catch (e: Exception) { return 0 }
             socket.broadcast = true
             for (round in 0 until 3) {
                 for (target in targets) for (port in intArrayOf(9, 7)) for (packet in packets) {
@@ -357,13 +445,22 @@ object Waker {
 }
 
 object MacClient {
-    /** One JSON line out, one JSON line back. `network`, when given, is the network to send it on. */
-    fun send(host: String, port: Int, request: JSONObject, readTimeoutMs: Int, network: Network? = null): JSONObject {
+    const val MAX_REPLY_BYTES = 64 * 1024
+    /** The profile carries two pictures, so it gets its own, larger limit. */
+    const val MAX_PROFILE_REPLY_BYTES = 6 * 1024 * 1024
+
+    /**
+     * One JSON line out, one JSON line back, always on `network` (the phone's Wi-Fi): there is no
+     * falling back to mobile data or a VPN. A reply longer than `maxReplyBytes` is refused.
+     */
+    fun send(
+        host: String, port: Int, request: JSONObject, readTimeoutMs: Int, network: Network,
+        maxReplyBytes: Int = MAX_REPLY_BYTES,
+    ): JSONObject {
         Socket().use { socket ->
             try {
-                network?.bindSocket(socket)
-                val address = network?.getByName(host) ?: InetAddress.getByName(host)
-                socket.connect(InetSocketAddress(address, port), 2500)
+                network.bindSocket(socket)
+                socket.connect(InetSocketAddress(network.getByName(host), port), 2500)
             } catch (e: Exception) {
                 throw ConnectFailed(e)
             }
@@ -372,10 +469,24 @@ object MacClient {
                 write((request.toString() + "\n").toByteArray(Charsets.UTF_8))
                 flush()
             }
-            val line = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8)).readLine()
-                ?: throw IOException("The Mac closed the connection")
-            return JSONObject(line)
+            return JSONObject(readLine(socket.getInputStream(), maxReplyBytes))
         }
+    }
+
+    /** Reads up to the first newline, giving up as soon as the line is longer than `limit`. */
+    fun readLine(input: InputStream, limit: Int): String {
+        val line = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            val newline = (0 until count).firstOrNull { buffer[it] == '\n'.code.toByte() }
+            line.write(buffer, 0, newline ?: count)
+            if (line.size() > limit) throw IOException("The Mac's reply was too long")
+            if (newline != null) return line.toString("UTF-8")
+        }
+        if (line.size() == 0) throw IOException("The Mac closed the connection")
+        return line.toString("UTF-8")
     }
 }
 
@@ -416,8 +527,10 @@ object Discovery {
         var resolving = false
         val listener = object : NsdManager.DiscoveryListener {
             override fun onServiceFound(info: NsdServiceInfo) {
-                // Bonjour may append " (2)" to the name after a conflict.
-                if (!info.serviceName.startsWith(serviceName)) return
+                // The exact name, or that name with the " (2)" Bonjour appends after a conflict;
+                // not just anything that starts the same way.
+                val found = info.serviceName
+                if (found != serviceName && !Regex(Regex.escape(serviceName) + " \\(\\d+\\)").matches(found)) return
                 synchronized(done) { if (resolving) return; resolving = true }
                 resolve(nsd, info) { found ->
                     if (found != null) { result = found; done.countDown() } else synchronized(done) { resolving = false }
@@ -444,26 +557,48 @@ object Discovery {
 class ProfileStore(context: Context) {
     private val wallpaperFile = File(context.filesDir, "wallpaper.jpg")
     private val avatarFile = File(context.filesDir, "avatar.jpg")
+    private val all get() = listOf(wallpaperFile, avatarFile).flatMap { listOf(it, File(it.path + ".tmp")) }
 
     fun save(profile: JSONObject) {
         write(wallpaperFile, profile.optString("wallpaper"))
         write(avatarFile, profile.optString("avatar"))
     }
 
+    /** Replaces the picture only if the new one is a sound image of a sensible size. */
     private fun write(file: File, base64: String) {
         if (base64.isEmpty()) { file.delete(); return }
+        if (base64.length > MAX_IMAGE_BYTES * 4 / 3 + 8) return
+        val bytes = try { Base64.getDecoder().decode(base64) } catch (e: IllegalArgumentException) { return }
         val temp = File(file.path + ".tmp")
-        temp.writeBytes(Base64.getDecoder().decode(base64))
-        temp.renameTo(file)
+        temp.writeBytes(bytes)
+        if (!sound(temp) || !temp.renameTo(file)) temp.delete()
     }
 
-    val hasWallpaper: Boolean get() = wallpaperFile.exists()
-    fun wallpaper(): Bitmap? = if (wallpaperFile.exists()) BitmapFactory.decodeFile(wallpaperFile.path) else null
-    fun avatar(): Bitmap? = if (avatarFile.exists()) BitmapFactory.decodeFile(avatarFile.path) else null
+    private fun sound(file: File): Boolean {
+        if (!file.exists() || file.length() > MAX_IMAGE_BYTES) return false
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        return bounds.outWidth in 1..MAX_IMAGE_SIDE && bounds.outHeight in 1..MAX_IMAGE_SIDE
+    }
 
-    fun clear() {
-        wallpaperFile.delete()
-        avatarFile.delete()
+    private fun load(file: File): Bitmap? =
+        if (sound(file)) try { BitmapFactory.decodeFile(file.path) } catch (e: OutOfMemoryError) { null } else null
+
+    val hasWallpaper: Boolean get() = wallpaperFile.exists()
+    fun wallpaper(): Bitmap? = load(wallpaperFile)
+    fun avatar(): Bitmap? = load(avatarFile)
+
+    /** Deletes the pictures and any half-written copy. True when nothing is left. */
+    fun clear(): Boolean {
+        all.forEach { it.delete() }
+        return all.none { it.exists() }
+    }
+
+    companion object {
+        /** Held while a profile is stored and while unpairing clears it, so the two can't interleave. */
+        val LOCK = Any()
+        const val MAX_IMAGE_BYTES = 4 * 1024 * 1024
+        const val MAX_IMAGE_SIDE = 4096
     }
 }
 
@@ -475,10 +610,13 @@ class MacLink(private val context: Context, private val prefs: Prefs) {
     var lastFailure: String = ""
         private set
 
-    fun request(request: JSONObject, readTimeoutMs: Int = 8000, rediscover: Boolean = true): JSONObject {
-        val network = LocalNet.find(context)
+    fun request(
+        request: JSONObject, readTimeoutMs: Int = 8000, rediscover: Boolean = true,
+        maxReplyBytes: Int = MacClient.MAX_REPLY_BYTES,
+    ): JSONObject {
+        val network = LocalNet.find(context) ?: throw ConnectFailed(IOException("this phone is not on Wi-Fi"))
         try {
-            val reply = MacClient.send(prefs.host, prefs.port, request, readTimeoutMs, network)
+            val reply = MacClient.send(prefs.host, prefs.port, request, readTimeoutMs, network, maxReplyBytes)
             lastFailure = ""
             return reply
         } catch (e: ConnectFailed) {
@@ -490,9 +628,10 @@ class MacLink(private val context: Context, private val prefs: Prefs) {
                 if (prefs.serviceName.isNotEmpty()) lastFailure += "; search by name found nothing"
                 throw e
             }
-            prefs.saveAddress(found.host, found.port)
             try {
-                val reply = MacClient.send(found.host, found.port, request, readTimeoutMs, network)
+                val reply = MacClient.send(found.host, found.port, request, readTimeoutMs, network, maxReplyBytes)
+                // Remember the new address only once whatever is there has accepted this phone.
+                if (reply.optBoolean("ok")) prefs.saveAddress(found.host, found.port)
                 lastFailure = ""
                 return reply
             } catch (again: ConnectFailed) {
@@ -515,22 +654,22 @@ class MacLink(private val context: Context, private val prefs: Prefs) {
     fun fetchProfile(): JSONObject? {
         val hello = hello()
         if (!hello.optBoolean("ok")) return null
-        val nonce = hello.getString("nonce")
+        val nonce = Replies.challenge(hello, prefs.macId) ?: return null
         val oneTime = KeyPairGenerator.getInstance("EC")
             .apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
         val oneTimeB64 = Proto.b64(oneTime.public.encoded)
-        val signature = Keys.deviceSign(Proto.profileMessage(hello.getString("macId"), nonce, oneTimeB64))
+        val signature = Keys.deviceSign(Proto.profileMessage(prefs.macId, nonce, oneTimeB64))
         val reply = request(
             JSONObject().put("op", "profile").put("keyId", prefs.keyId).put("nonce", nonce)
                 .put("ephKey", oneTimeB64).put("sig", Proto.b64(signature)),
-            readTimeoutMs = 15000,
+            readTimeoutMs = 15000, maxReplyBytes = MacClient.MAX_PROFILE_REPLY_BYTES,
         )
         if (!reply.optBoolean("ok")) return null
         val decoder = Base64.getDecoder()
         val plain = Proto.openProfile(
-            decoder.decode(reply.getString("data")), decoder.decode(reply.getString("macKey")), oneTime.private, nonce,
+            decoder.decode(reply.optString("data")), decoder.decode(reply.optString("macKey")), oneTime.private, nonce,
         )
-        return JSONObject(String(plain, Charsets.UTF_8)).put("hash", reply.optString("hash"))
+        return JSONObject(String(plain, Charsets.UTF_8)).put("hash", Replies.text(reply, "hash", 64))
     }
 
     fun act(action: String, nonce: String, signature: ByteArray): JSONObject =

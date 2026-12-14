@@ -6,6 +6,7 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -36,6 +37,8 @@ class PairActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The pairing code is on this screen: keep it out of screenshots and the recent-apps view.
+        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         setContentView(R.layout.activity_pair)
         nsd = getSystemService(Context.NSD_SERVICE) as NsdManager
 
@@ -81,8 +84,12 @@ class PairActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        // Leaving this screen abandons the attempt: a late "allowed" from the Mac saves nothing.
+        cancelled = true
         io.shutdownNow()
     }
+
+    @Volatile private var cancelled = false
 
     private fun addService(info: NsdServiceInfo) {
         if (services.containsKey(info.serviceName)) return
@@ -94,8 +101,8 @@ class PairActivity : AppCompatActivity() {
             textSize = 17f
             id = View.generateViewId()
         }
+        // Nothing is chosen for you: the first name to turn up is not necessarily your Mac.
         macList.addView(button)
-        if (services.size == 1) macList.check(button.id)
     }
 
     private fun pair() {
@@ -148,8 +155,15 @@ class PairActivity : AppCompatActivity() {
                 .put("authKey", authB64)
                 .put("deviceKey", deviceB64)
                 .put("proof", Proto.pairProof(code, authB64, deviceB64))
+            // Pairing happens on Wi-Fi only, like everything else; never over mobile data or a VPN.
+            val network = LocalNet.find(this)
+            if (network == null) {
+                Keys.delete()
+                fail("Connect this phone to the same Wi-Fi as your Mac, then pair.")
+                return
+            }
             // Long timeout: the Mac holds the connection while you confirm there.
-            val reply = MacClient.send(host, port, request, 120_000)
+            val reply = MacClient.send(host, port, request, 120_000, network)
 
             if (!reply.optBoolean("ok")) {
                 Keys.delete()
@@ -158,17 +172,26 @@ class PairActivity : AppCompatActivity() {
                     "not_pairing" -> "The Mac isn't in pairing mode. On the Mac: ZapKey menu > Pair a Phone…"
                     "denied" -> "Pairing was declined on the Mac."
                     "busy" -> "The Mac is busy with another pairing request."
+                    "too_many" -> "Five phones are already paired with that Mac. Remove one there (ZapKey menu > Paired Phones), then pair again."
+                    "unavailable" -> "The Mac couldn't save the pairing. Nothing was changed. Try again."
                     else -> "The Mac refused: ${reply.optString("error")}"
                 })
                 return
             }
-            val macId = reply.getString("macId")
-            if (!Proto.pairOkProofValid(code, macId, keyId, reply.optString("proof"))) {
+            val macId = reply.optString("macId")
+            if (macId.isEmpty() || !Proto.pairOkProofValid(code, macId, keyId, reply.optString("proof"))) {
                 Keys.delete()
                 fail("The reply didn't come from the Mac showing that code. Nothing was saved.")
                 return
             }
-            Prefs(this).savePairing(keyId, macId, reply.optString("macName", "Mac"), serviceName, host, port)
+            if (cancelled) {
+                // The Mac may have added this phone, but its keys are erased here, so that entry
+                // can do nothing; it can be removed on the Mac.
+                Keys.delete()
+                return
+            }
+            val macName = reply.optString("macName", "Mac").filter { !it.isISOControl() }.take(80).ifEmpty { "Mac" }
+            Prefs(this).savePairing(keyId, macId, macName, serviceName, host, port)
             runOnUiThread { finish() }
         } catch (e: ConnectFailed) {
             safeDeleteKeys()

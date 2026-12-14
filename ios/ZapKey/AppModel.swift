@@ -139,9 +139,14 @@ final class AppModel: ObservableObject {
         let session = MacSession(pairing: pairing)
 
         guard let hello = try? await session.hello() else { failedPolls += 1; showUnreachable(); return }
-        guard hello["ok"] as? Bool == true, let nonce = hello["nonce"] as? String,
-              let macId = hello["macId"] as? String else {
+        guard hello["ok"] as? Bool == true, let nonce = hello["nonce"] as? String else {
             showRefused(hello["error"] as? String ?? ""); return
+        }
+        // Sign only for the Mac this device was paired with, using the identity stored then.
+        let macId = pairing.macId
+        guard hello["macId"] as? String == macId else {
+            message = "The computer that answered is not the Mac this device is paired with, so nothing was sent to it."
+            return
         }
         guard hello["locked"] as? Bool == true else {
             showState(locked: false)
@@ -181,9 +186,14 @@ final class AppModel: ObservableObject {
         let session = MacSession(pairing: pairing)
 
         guard let hello = try? await session.hello() else { failedPolls += 1; showUnreachable(); return }
-        guard hello["ok"] as? Bool == true, let nonce = hello["nonce"] as? String,
-              let macId = hello["macId"] as? String else {
+        guard hello["ok"] as? Bool == true, let nonce = hello["nonce"] as? String else {
             showRefused(hello["error"] as? String ?? ""); return
+        }
+        // Sign only for the Mac this device was paired with, using the identity stored then.
+        let macId = pairing.macId
+        guard hello["macId"] as? String == macId else {
+            message = "The computer that answered is not the Mac this device is paired with, so nothing was sent to it."
+            return
         }
         guard hello["locked"] as? Bool == false else {
             showState(locked: true)
@@ -228,8 +238,8 @@ final class AppModel: ObservableObject {
         defer { busy = false }
         let session = MacSession(pairing: pairing)
         guard let hello = try? await session.hello(), hello["ok"] as? Bool == true,
-              let nonce = hello["nonce"] as? String, let macId = hello["macId"] as? String,
-              let signature = try? KeyStore.signDevice(Proto.actMessage(action: "wake", macId: macId, nonce: nonce)),
+              let nonce = hello["nonce"] as? String, hello["macId"] as? String == pairing.macId,
+              let signature = try? KeyStore.signDevice(Proto.actMessage(action: "wake", macId: pairing.macId, nonce: nonce)),
               let reply = try? await session.act("wake", nonce: nonce, signature: signature),
               reply["ok"] as? Bool == true else { return }
         let locked = reply["locked"] as? Bool ?? false
@@ -419,7 +429,10 @@ final class AppModel: ObservableObject {
         case "no_accessibility": return "The Mac needs Accessibility access for ZapKey. On the Mac: ZapKey menu > Grant Accessibility Access…"
         case "password_changed": return "Your Mac password changed. On the Mac: ZapKey menu > Change Saved Mac Password…"
         case "unlock_failed": return "The Mac got the request but the screen stayed locked. Try once more."
-        case "lock_failed": return "The Mac couldn't lock the screen."
+        case "lock_failed": return "The Mac did NOT lock: macOS didn't confirm the screen locked. Lock it at the Mac."
+        case "cancelled": return "The unlock was called off on the Mac: it was locked again or its setup changed meanwhile."
+        case "unavailable": return "The Mac couldn't save a change to its paired phones, so it is refusing requests for now. Check the ZapKey menu on the Mac."
+        case "other_user": return "Someone else is signed in on the Mac's screen, so ZapKey won't type your password there."
         case "expired": return "That took too long. Try again."
         case "bad_signature": return "The Mac rejected this device's key. Unpair and pair again."
         case "busy": return "The Mac is already working on an unlock."

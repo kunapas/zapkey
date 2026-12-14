@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.os.Build
 import android.view.View
 import android.widget.ImageView
 import android.widget.TextView
@@ -79,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     /** True when `message` is showing a setup problem reported by the Mac. */
     private var issueShown = false
     private var shownProfileHash: String? = null
+    private var tipDialog: androidx.appcompat.app.AlertDialog? = null
     private var profileTriedAt = 0L
 
     private val grayscale = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
@@ -143,12 +145,41 @@ class MainActivity : AppCompatActivity() {
                 else -> false
             }
         }
-        requestedAction = intent?.getStringExtra(EXTRA_ACTION)
+        requestedAction = TileRequest.take()
+
+        // The Mac's name, the owner's name and picture shouldn't linger in the recent-apps view.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
+        // Pairing details without the keys (app data copied from another phone, or keys erased by
+        // Android) are not a pairing: start clean instead of showing someone else's Mac.
+        if (prefs.paired && !keysComplete()) {
+            forgetPairing()
+            message.text = "This phone no longer has its key for your Mac, so it has been unpaired. " +
+                "Pair again, and remove the old entry on the Mac (ZapKey menu > Paired Phones)."
+        }
+    }
+
+    private fun keysComplete(): Boolean = try { Keys.complete() } catch (e: Exception) { false }
+
+    /** Erases the keys, the pairing details and the cached pictures. False if a key survived. */
+    private fun forgetPairing(): Boolean {
+        try { Keys.delete() } catch (e: Exception) { /* checked below */ }
+        val keysGone = try { !Keys.exist() } catch (e: Exception) { false }
+        // The lock keeps a profile download that is still finishing from writing after this.
+        synchronized(ProfileStore.LOCK) {
+            prefs.clearPairing()
+            profile.clear()
+        }
+        shownProfileHash = null
+        reachable = false
+        failedPolls = 0
+        wakingUntil = 0L
+        wakeTried = false
+        return keysGone
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        requestedAction = intent.getStringExtra(EXTRA_ACTION)
+        requestedAction = TileRequest.take()
         autoOffered = false
     }
 
@@ -181,6 +212,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        tipDialog?.dismiss()
         io.shutdownNow()
         background.shutdownNow()
     }
@@ -264,11 +296,16 @@ class MainActivity : AppCompatActivity() {
         val now = SystemClock.elapsedRealtime()
         if (now - profileTriedAt < 20_000) return
         profileTriedAt = now
+        val pairedAs = prefs.keyId
         background.execute {
             try {
                 val fetched = link.fetchProfile() ?: return@execute
-                profile.save(fetched)
-                prefs.saveProfile(fetched)
+                synchronized(ProfileStore.LOCK) {
+                    // Unpaired (or paired with another Mac) while this was downloading: drop it.
+                    if (prefs.keyId != pairedAs || pairedAs.isEmpty()) return@execute
+                    profile.save(fetched)
+                    prefs.saveProfile(fetched)
+                }
                 runOnUiThread { if (!isFinishing && !isDestroyed) applyProfile() }
             } catch (e: Exception) {
                 // Cosmetic only; the next status check tries again.
@@ -326,8 +363,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val nonce = hello.getString("nonce")
-        val text = Proto.actMessage("unlock", hello.getString("macId"), nonce)
+        val nonce = challenge(hello) ?: return
+        val text = Proto.actMessage("unlock", prefs.macId, nonce)
         busy = true
         setButtons(unlock = false, lock = false)
 
@@ -361,15 +398,27 @@ class MainActivity : AppCompatActivity() {
             .setSubtitle("Touch the fingerprint sensor")
             .setNegativeButtonText("Cancel")
             .setAllowedAuthenticators(BIOMETRIC_STRONG)
-            .setConfirmationRequired(false)
             .build()
         prompt.authenticate(info, BiometricPrompt.CryptoObject(signature))
     }
 
+    /**
+     * The challenge to sign, or null (with an explanation on screen) if the reply is incomplete or
+     * comes from a computer other than the Mac this phone was paired with.
+     */
+    private fun challenge(hello: JSONObject): String? {
+        val nonce = Replies.challenge(hello, prefs.macId)
+        if (nonce == null) {
+            message.text = "The computer that answered is not the Mac this phone is paired with, " +
+                "so nothing was sent to it."
+        }
+        return nonce
+    }
+
     private fun lock(hello: JSONObject) {
-        val nonce = hello.getString("nonce")
+        val nonce = challenge(hello) ?: return
         val signed = try {
-            Keys.deviceSign(Proto.actMessage("lock", hello.getString("macId"), nonce))
+            Keys.deviceSign(Proto.actMessage("lock", prefs.macId, nonce))
         } catch (e: Exception) {
             message.text = "Couldn't use the phone's key. Unpair and pair again."
             return
@@ -390,6 +439,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (prefs.wakeAddresses.isEmpty()) return
+        if (!Waker.allowed(this, prefs)) {
+            message.text = "The wake signal is only sent on the Wi-Fi network where this phone last reached your Mac."
+            return
+        }
         wakingUntil = SystemClock.elapsedRealtime() + 45_000
         wakeTried = true
         sendWakeSignal()
@@ -408,9 +461,9 @@ class MainActivity : AppCompatActivity() {
      * (signed with this phone's key) to wake fully and light its displays.
      */
     private fun wakeFully(hello: JSONObject) {
-        val nonce = hello.getString("nonce")
+        val nonce = challenge(hello) ?: return
         val signed = try {
-            Keys.deviceSign(Proto.actMessage("wake", hello.getString("macId"), nonce))
+            Keys.deviceSign(Proto.actMessage("wake", prefs.macId, nonce))
         } catch (e: Exception) {
             return
         }
@@ -430,6 +483,10 @@ class MainActivity : AppCompatActivity() {
                     reply == null -> { failedPolls++; showSearching() }
                     reply.optBoolean("ok") -> {
                         showState(reply.optBoolean("locked"))
+                        if (reply.optString("result") == "unlocked") {
+                            prefs.unlockCount = prefs.unlockCount + 1
+                            maybeAskForTip()
+                        }
                         message.text = when (reply.optString("result")) {
                             "unlocked" -> "Unlocked."
                             "already_unlocked" -> "Your Mac was already unlocked."
@@ -567,7 +624,10 @@ class MainActivity : AppCompatActivity() {
         "no_accessibility" -> "The Mac needs Accessibility access for ZapKey. On the Mac: ZapKey menu > Grant Accessibility Access…"
         "password_changed" -> "Your Mac password changed. On the Mac: ZapKey menu > Change Saved Mac Password…"
         "unlock_failed" -> "The Mac got the request but the screen stayed locked. Try once more."
-        "lock_failed" -> "The Mac couldn't lock the screen."
+        "lock_failed" -> "The Mac did NOT lock: macOS didn't confirm the screen locked. Lock it at the Mac."
+        "cancelled" -> "The unlock was called off on the Mac: it was locked again or its setup changed meanwhile."
+        "unavailable" -> "The Mac couldn't save a change to its paired phones, so it is refusing requests for now. Check the ZapKey menu on the Mac."
+        "other_user" -> "Someone else is signed in on the Mac's screen, so ZapKey won't type your password there."
         "expired" -> "That took too long. Try again."
         "bad_signature" -> "The Mac rejected this phone's key. Unpair and pair again."
         "busy" -> "The Mac is already working on an unlock."
@@ -585,28 +645,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Now and then, after a successful unlock, asks whether the person would like to tip. It stops
+     * for good once they say they have. Nothing in the app depends on the answer.
+     */
+    private fun maybeAskForTip() {
+        if (tipDialog?.isShowing == true) return
+        val now = System.currentTimeMillis()
+        if (!TipReminder.due(prefs.tipped, prefs.unlockCount, prefs.tipAskedAt, now)) return
+        prefs.tipAskedAt = now
+        tipDialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.tip_title)
+            .setMessage(R.string.tip_message)
+            .setPositiveButton(R.string.menu_support) { _, _ -> openSupportPage() }
+            .setNegativeButton(R.string.tip_done) { _, _ ->
+                prefs.tipped = true
+                Toast.makeText(this, R.string.tip_thanks, Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton(R.string.tip_later, null)
+            .show()
+    }
+
     private fun confirmUnpair() {
         MaterialAlertDialogBuilder(this)
             .setTitle("Unpair ${prefs.macName}?")
             .setMessage("This erases the key on this phone. Also remove this phone on the Mac: ZapKey menu > Paired Phones.")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Unpair") { _, _ ->
-                try { Keys.delete() } catch (e: Exception) { /* nothing to delete */ }
-                prefs.clearPairing()
-                profile.clear()
-                reachable = false
-                failedPolls = 0
-                wakingUntil = 0L
-                wakeTried = false
-                message.text = ""
+                val keysGone = forgetPairing()
+                message.text = if (keysGone) "" else
+                    "Unpaired, but Android didn't erase the old key. Remove this phone on the Mac " +
+                    "(ZapKey menu > Paired Phones) so the key is worthless."
                 render()
             }
             .show()
     }
 
     // endregion
-
-    companion object {
-        const val EXTRA_ACTION = "com.zapkey.app.ACTION"
-    }
 }
